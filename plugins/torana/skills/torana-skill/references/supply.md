@@ -126,6 +126,10 @@ fetched server-side, so the answer is about what is RUNNING, not about a pasted 
 "$TORANA" datalake supply workspace <WORKSPACE-ID> --only-broken
 ```
 
+This is the expert view. For a customer, the same results are split by who must act: the reasons they can fix are App
+Gaps lines (`ai-home get --section blind`), Torana's are App Health parts (`app <ID> health`); the App's Composition view
+has no supply banner, only a marker on each problem node. Quote those, not this table.
+
 ⛔ **Four `answerable` states, and two of them produce zero rows for OPPOSITE reasons.**
 Telling those apart is most of what this is for: a rule that can never fire looks exactly
 like a well-configured rule on a quiet week.

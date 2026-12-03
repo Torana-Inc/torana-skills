@@ -28,7 +28,7 @@ ids only) when you need a widget's id.
 <Widget title>   [table]
   <The widget's one-line description.>
   Health      ▲ Blocked — yours. This widget cannot return anything on this account: 1 of the <N> fields it reads are not being supplied.
-              Owner: your setup — a tool needs connecting or configuring
+              Owner: your setup — a tool needs connecting or configuring   (ours reads e.g. "torana — this value has to be recorded by the app")
   Freshness   ⚠ Stale — oldest data is from <date and time, UTC> (<how long ago>)
               What to do: <the platform's next step, naming the transformer or integration>
               Data as of <how long ago> · Last push <how long ago> · Query ran <how long ago>
@@ -41,7 +41,7 @@ ids only) when you need a widget's id.
 | Part | What it tells you |
 |---|---|
 | Title, `[type]`, description | What the widget shows. `widget <ID> render` also prints "How to read this:", the author's longer explanation. |
-| **Health** | Whether every field the widget reads is being supplied. Printed only when something is not. States: `✓ Healthy`, `◐ Degraded` (it returns rows, some fields are empty), `▲ Blocked — yours` (you need to connect or configure a tool), `✕ Blocked — ours` (the platform does not collect it yet), `? unknown`. The **Owner** line says who can close the gap. |
+| **Health** | Whether every field the widget reads is being supplied. Printed only when something is not. States: `✓ Healthy`, `◐ Degraded` (it returns rows, some fields are empty), `▲ Blocked — yours` (you need to connect or configure a tool), `✕ Blocked — ours` (Torana's side: the platform does not collect it yet, the app has to record the value, or the app's step has not produced it; the **Owner** line says which), `? unknown`. The **Owner** line says who can close the gap and why. |
 | **Freshness** | `⚠ Stale` means the data is older than it should be. "What to do" is the platform's own next step; "Where" names the transformer or integration to look at. A card that is not stale shows only the data-age line. |
 | **Empty** / **Failed** | Why the card shows nothing (below). |
 | rows | The table, series or value. Cells are never cut short. A long table is followed by its row count. |
