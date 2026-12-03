@@ -174,15 +174,24 @@ are refreshed on every deploy and bundle upgrade; nothing edits them, so there i
 "$TORANA" app "$APP_ID" outcomes                        # first findings looked at / set aside as noise / noise removed (right now; "Not measured for this app" when the app declares no funnel), then the last 30 days: raised, closed automatically / by a person or agent / by a fix, fixes, median time to fix, overdue now
 "$TORANA" app "$APP_ID" policies                        # every setting the app uses: default, value in force, and where it came from
 # ⚠️ CHANGES THE TENANT'S POLICY (shared by every app that uses the key; the apps are named and you are asked first):
-"$TORANA" app "$APP_ID" policies set <KEY> <VALUE>      # VALUE is JSON or a bare word; the app updates on its own
+"$TORANA" app "$APP_ID" policies set <KEY> <VALUE>      # VALUE is JSON or a bare word; the output says whether the update started, or that it did NOT and why
 "$TORANA" app "$APP_ID" policies set <KEY> --default    # drop your value: the platform default applies again (nothing is copied)
 "$TORANA" vm policy unset <KEY>                         # the same clear, by key (needs policy:bind)
 ```
 
-Under the intent, `engagement` prints what the app does at each stage it serves, one labelled line per stage
-(`Assess:`, `Triage:`, `Prioritize:`, `Remediate:`, `Verify:`, always in that order; `--json`: `intent.stages`, each
-`{stage, text, proposal_ids}`). A stage the app's deployed links do not serve is left out, and no lines print when none were
-written: say so, never fill a stage in. Triage separates the signal from the noise; Prioritize ranks within the signals.
+Under the intent, `engagement` prints what the app does at each part it serves, one labelled line per part, named by that part's
+own title; in the app's own order when the app records it (`intent.links_ordered` true), otherwise in no order you may state (an app with the Assess, Triage, Prioritize, Remediate and Verify links reads those five
+lines; an app with other links reads theirs, any number; `--json`: `intent.stages`, each `{stage, text, proposal_ids}`). A part
+the model did not explain is left out, and no lines print when none were written: say so, never fill one in. Then:
+
+- `About this app` is the app's own description as written (`--json`: `intent.app_description`).
+- `What each part is for` lists every part with its own intent text as written, in the app's order (`--json`: `intent.links`,
+  each `{title, intent_text, order, link_id, proposal_id}`). The parts are numbered only when `intent.links_ordered` is true. When
+  it is false the app does not record its link order, so the parts print with a dash and no order is implied: never say one
+  comes before another.
+
+`engagement`, `outcomes` and `policies` take the app's full id, or its first 4 or more characters when exactly one app starts with
+them; anything else is refused in words and nothing is read.
 
 An outcome that cannot be read prints "could not be read", never 0. A source says "default", "your policy" or "from your
 policy document". Do not tell a user to edit Intent or Goals, and do not read them from chat memories.
@@ -221,6 +230,11 @@ What to do with an answer:
   App Health rows: they are the Landing Page's **App Gaps** section (`"$TORANA" app "$APP_ID" ai-home get --section
   blind`). App Health lists only what was set up and stopped working. One thing is never in both. If App Gaps says it
   could not be read, that is not "nothing missing": refresh and read it again.
+- **Data an app's pieces need** (the supply check): a source, setting or sign-in you can supply is an App Gaps line
+  (kind `data_missing`, naming the pieces it blocks and the fix); what Torana must fill is an App Health part in the row of
+  the piece (`detection_blocked_torana`, `figures_blind_torana`, `table_blocked_torana`, or the colourless "cannot return
+  anything here: they read data this account does not collect"). Two exceptions appear in both: a refused sign-in, and a
+  check missing both kinds of data (each place names its own part).
 - Nothing has been computed yet: the command says so and gives the refresh command. That is not a healthy app.
 
 "Is my app healthy?" is answered from this command. Say which rows are not Operational and what each says; do not say

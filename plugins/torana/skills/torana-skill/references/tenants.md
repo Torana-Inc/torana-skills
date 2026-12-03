@@ -21,6 +21,7 @@ logs. All operations go through the `torana` CLI — no curl, no raw API calls.
 > suspension/deletion, and impersonation are super admin operations not covered here.
 
 
+
 ---
 
 ## Bootstrap — Install & Authenticate
