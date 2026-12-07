@@ -28,7 +28,7 @@ description: >
   from `torana-text-to-sql`, runs it and answers with the rows. You write the SQL yourself. Never start or drive
   a Torana agent or chat (Ask AI, the Chat tab, widget chat), even when asked: work the answer out from the CLI.
 metadata:
-  version: "2.2"
+  version: "2.3"
   last_updated: "2026-09-02"
   platform_version_tested: "2026.1"
 ---

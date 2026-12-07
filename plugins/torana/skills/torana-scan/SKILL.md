@@ -15,8 +15,8 @@ description: >
   profile) that drops into the `vulnerabilities` / `repositories` sink tables
   under a source-neutral repository id.
 metadata:
-  version: "2.9.0"
-  last_updated: "2026-10-21"
+  version: "2.11.0"
+  last_updated: "2026-12-07"
   platform_version_tested: "2026.1"
 ---
 
@@ -461,6 +461,11 @@ Each engine line also reports its **coverage** when the engine can measure it:
 The same numbers land in `run.properties.torana.coverage`, so what the scan *missed*
 travels with what it found instead of being reconstructable only by hand afterwards.
 
+For `trivy-fs` the block also lists the dependency files it examined (`targets`) and, for a scan
+of the repository root, `tree`: every tracked dependency file at the scanned commit. A finding
+from a lock file that was later DELETED or moved is then closed by the next full scan
+(`torana ingest sarif --scan-scope full`), since its file is provably gone at that commit.
+
 > ⚠️ **`rules_timed_out` is not stable across runs.** Semgrep's per-rule limit is
 > wall-clock, so the same repo, ruleset and engine yield different counts under
 > different machine load (observed: 3 on one run, 1 on the next, with
@@ -501,6 +506,36 @@ travels with what it found instead of being reconstructable only by hand afterwa
 > stays **empty for pip `requirements*.txt` targets by design** — Trivy reports no
 > relationship for them at all. Only true lock files (`uv.lock`, `poetry.lock`,
 > `package-lock.json`, …) populate it. Do not chase those NULLs as a bug.
+
+> ⛔ **A lock the build never reads is not reported** (`build_sarif.py`, FIXPR_WORKFLOW_E2E G1). When every
+> Dockerfile at the scan root installs from the manifest (`uv-pip-install -e .`, `pip install .`) and none reads
+> the lock (names it, mounts it, `uv sync`, `--frozen`, `npm ci`, …), and no `setup.py`/`setup.cfg`/
+> `pyproject.toml` names it, the lock's SCA results are left out: they describe nothing that ships, and the
+> fix-PR planner declines every fix to them (`lock_not_shipped`), so they could never be closed. The decision is
+> the planner's own function (`lock_provenance.lock_shipped`), never a second copy. Anything unclear (no
+> Dockerfile, a nested lock, `make`, a script, a `$VAR` install) keeps every result. The console says
+> `NOTE: N SCA result(s) in uv.lock not reported: …` and the run carries `properties.torana.not_shipped_files`
+> (file, why, the Dockerfile lines). The file stays in `coverage.targets`, so the server retires the findings an
+> earlier scan raised from it (`disappeared`). Image scans still report what the image ships.
+> ⛔ **A test-fixture manifest is not reported** (`build_sarif.py`, FIXPR_WORKFLOW_E2E G12). SCA results from a file
+> under a `fixtures/`, `__fixtures__/` or `testdata/` DIRECTORY (exact path segments: `tests/`, `test_data/` and
+> `sample-data/` are deliberately not included) are left out: nothing builds or ships a fixture. Each such file is
+> listed in `coverage.excluded` as `{path, reason: "test fixture", results_left_out}` and printed as a NOTE, so the
+> skip is visible, and it stays in `coverage.targets`, so the server retires the rows an earlier scan raised from it
+> (`disappeared`). Kept: a fixture `requirements*.txt` that a file outside every fixture tree installs by name (CI,
+> a Makefile, another requirements file).
+> ⭐ **A requirements file developers install is still reported** (G9): when another file in the repository
+> installs it by name (`-r`/`-c` in another requirements file, `pip install -r …` in a README, Makefile, script or
+> CI workflow, read from that file's own directory), `lock_shipped` answers `installed_by_developers`, not
+> `not_used`. Its findings are real and close only by editing the file: the planner plans that edit as a
+> `stale_pin` a person accepts (`approve --accept-stale-pin`).
+> ⭐ **An upper bound below the fix is planned as a lift a person accepts** (C2): when the declaration the scanned
+> lock reads (`base-image/requirements.in` `<1.0`) excludes the fix, `remediation_plan.py` edits it in the
+> manifest's own style (`>=<target>,<next major>`) in the lock's class-3 group, and the row carries `upper_bound`
+> (`lifts`, `stated_reason`, `crosses_major`). `remediation_apply.py` writes the edit and the re-lock in one commit.
+> Only a person accepts it (`approve --accept-bound-lift`). An exclusion of the fix itself (`!=<target>`) or a bound
+> the scanned lock does not read stays `edit_needs_human`. Planning from the repository whose lock every image
+> builds FROM takes the services' image members (C1).
 
 > ⚠️ **`--out-dir` is per-user (`/tmp/scanpack-<uid>`) and is cleared per engine
 > before each run.** It used to be a fixed shared `/tmp/scanpack`: on a multi-user
@@ -778,8 +813,9 @@ python3 references/remediation_plan.py --repo . --findings findings.json --api-d
 "$TORANA" remediation-plans propose --plan plan.json --findings findings.json --probe probe.json --repo-key "$KEY"
 # once approved — the laptop lane, from the TARGET repository's checkout (your working tree is never touched):
 python3 references/remediation_apply.py --plan-id <ID> --repo ../deploy --apply --work "$W" --commit --json
-git -C ../deploy show torana/alert-<ALERT_ID>               # look at it; then, after the developer says yes:
-python3 references/remediation_apply.py --plan-id <ID> --repo ../deploy --apply --work "$W" --commit --push-pr --json
+git -C "$W/clone" show torana/alert-<ALERT_ID>              # look at it (the lane's own clone); after a yes:
+python3 references/remediation_apply.py --plan-id <ID> --repo ../deploy --apply --work "$W" --commit --push-pr \
+    --vet "$W/vet.json" --json                              # after the developer's review of the diff
 # or the platform's App opens it (a runner with a lease):
 python3 references/remediation_apply.py --plan-id <ID> --repo . --repo-key "$KEY" --with ../deploy \
     --apply --work "$W" --open-pr --holder-run "$RUN"
@@ -794,10 +830,21 @@ python3 references/remediation_apply.py --plan-id <ID> --repo . --repo-key "$KEY
 | `--plan FILE --apply --work DIR` | the probe: edit copies, resolve, gates; `probe.json` for `propose` |
 | `--plan-id ID --apply --work DIR --probe` | re-prove a server plan from its stored rows (the highest target any subject needs, overrides, dropped packages left out), then `propose --refresh-plan-id ID` |
 | `--plan-id ID --apply --work DIR --open-pr` | an APPROVED plan: lease → apply → `torana remediation-plan ID open-pr` → release. `plan_stale` / `content_outside_lane` → re-probe; `base_moved` → re-run once; `pr_pending` → the next run records it; a held lease → skip (exit 0) |
-| `--plan-id ID --repo <TARGET checkout> --apply --work DIR --commit` | the laptop lane: GitHub readiness first (B22; for `--commit` alone too, so a not-ready GitHub exits 6 with each check's words and who fixes it, and nothing is committed), then fetch `origin/<base>`, gate the plan ON IT, commit exactly the gated files on a new branch `torana/alert-<id>` whose parent is `origin/<base>` (commit message = `pr-text`'s, with the trailers). ⛔ The working tree, its branch and its uncommitted edits are never touched (temporary index; no checkout). A rerun with the same result is `already_committed`; that branch with other content (locally or on origin) is refused, never replaced |
+| `--plan-id ID --repo <TARGET checkout> --apply --work DIR --commit` | the laptop lane: GitHub readiness first (B22; for `--commit` alone too, so a not-ready GitHub exits 6 with each check's words and who fixes it, and nothing is committed), then fetch `origin/<base>`, gate the plan ON IT, commit exactly the gated files on a new branch `torana/alert-<id>` whose parent is `origin/<base>` (commit message = `pr-text`'s, with the trailers). ⛔ The working tree, its branch, its uncommitted edits and its refs are never touched: the base is fetched, and the branch made, in the lane's own clone `--work/clone` (`git clone --shared --no-checkout`; `.clone` in the result; F11). A rerun with the same result is `already_committed`; THIS plan's own unpushed branch from an earlier run on an older base is replaced by the new gated commit (compare-and-swap); any other branch of that name with other content (in the clone or on origin) is refused, never replaced or forced |
 | `--plan-id ID --repo <TARGET checkout> --apply --work DIR --follow-up --check` | EM D-22: a follow-up commit for the plan's OPEN fix PR. Refused first (exit 2, nothing written) unless the plan is approved, the PR is open, Torana's stored CI read is of the PR's current head, and a failed check is attributed `caused_by_fix` (`--anyway` to build without one). Then gates the plan **as approved now** on the PR's own base (where its head meets `origin/<base>`) and builds the commit: tree = that base + the gated files, parent = the PR's head, so the PR's diff stays exactly the plan's lane. Pushes nothing. `nothing_to_add` = the plan is already on the branch (a corrected fix needs an `override` first) |
 | `… --follow-up --push` | the developer's yes: push the commit to `refs/torana/follow-up/<alert>/<sha7>` (outside refs/heads, so no workflow runs) → `torana remediation-plan ID verify-follow-up` (GitHub's diff, the plan's lane) → only on a pass `git push origin <sha>:refs/heads/torana/alert-<id>`, a plain fast-forward. `not_fast_forward` = someone pushed meanwhile: reported, never forced. The side ref is deleted (sha-matched) on every path. ⛔ Ask the developer first; a free-form source edit never goes through this mode |
-| `… --commit --push-pr` | then: `reserve-pr` → `git push -u origin <branch>` (YOUR credentials, never `--force`) → `gh pr create --title … --body-file … [--draft]` → `record-pr --pr-number N --claim-id C`. A failed push or `gh` hands the reservation back (`release-pr`) and says what to do. ⛔ Ask the developer before running it: it pushes and opens a PR under their GitHub identity |
+| `… --commit --push-pr` | then (gates 4-5 are NOT run again when an earlier `--commit` in the same `--work` gated the identical tree and they passed: the report and the PR say "ran at commit <sha>; tree unchanged, not re-run"; anything different runs them, F13): `reserve-pr` → `git push -u origin <branch>` (YOUR credentials, never `--force`) → `gh pr create --title … --body-file … [--draft]` → `record-pr --pr-number N --claim-id C`. A failed push or `gh` hands the reservation back (`release-pr`) and says what to do. ⛔ Ask the developer before running it: it pushes and opens a PR under their GitHub identity |
+
+**Gates 4-5 install the way the image does (G5, 2026-12-06).** `test_ladder.py` follows a root `Dockerfile` that
+installs the project (not `uv.lock`) into a scratch `.torana-gate-venv`; `uv.lock` is used only when the image reads it
+or there is no Dockerfile; a package with no lock installs as `pip install .`. Gate 4 reads back each planned package's
+installed version: any other than the target makes gates 4-5 `not_run` ("not run: the install put X a, not the plan's
+target b"), never a pass. Only-in-the-image inputs (`name @ file:///app/…`, git-ignored requirement files) are
+`unsupported` with the reason; a suite is never run on whatever this machine has installed.
+
+**A PR set's merge order (G4).** `references/pr_set_order.py order | annotate | advance`: which plan of a set waits for
+which (from the checkouts' manifests), a "Merge order" block in every PR, dependents drafted while they wait, their
+failed CI re-run once the provider merges. The triage skill's D5b runs it.
 
 **Laptop lane exit codes** (`--json`: `{plan_id, mode, status, branch, commit, base_sha, draft, pushed, pr, claim_id,
 why, next}`): 0 `committed` / `already_committed` / `recorded` · 2 `refused` before any write (not approved, already
@@ -887,6 +934,31 @@ no-fix dependency is switched off for now (`REMOVALS_ENABLED`).
 ---
 
 ## Changelog
+
+- **v2.10.4 (2026-12-07)** — **Plan pointers name the repository, not the checkout folder (FIXPR_WORKFLOW_E2E.md
+  F14).** Evidence `file:line` pointers read `<repository>/<file>:<line>` (the `origin` remote's name, plus the
+  tree's path inside it), so a PR body no longer says `p2-fe-fasturi/package-lock.json:9276`; the folder is used
+  only when the tree has no remote. Each `scope[]` entry gains `repository` (that name). `scope[].repo` and every
+  `repo` key stay the folder label.
+- **v2.10.3 (2026-12-07)** — **Gates 4-5 run once per tree (FIXPR_WORKFLOW_E2E.md F13).** `--commit --push-pr` in the
+  same `--work` as an earlier `--commit` reuses that run's gate 4-5 results when it gates the identical tree
+  (`gates_45_fingerprint`: plan, base commit, changed bytes, discovered commands); their `why` says "ran at commit
+  <sha>; tree unchanged, not re-run". A moved base, other commands, or any result other than passed runs them again.
+- **v2.10.2 (2026-12-07)** — **Test-fixture manifests are not findings (FIXPR_WORKFLOW_E2E.md G12).** `build_sarif.py`
+  leaves out SCA results from files under a `fixtures/`, `__fixtures__/` or `testdata/` directory (a repository's
+  sample repos re-raised 100 Trivy rows per scan), lists each file in `coverage.excluded` (`reason: "test fixture"`)
+  and keeps it in `coverage.targets`, so the server retires the old rows (`disappeared`). `tests/` alone is not a
+  fixture tree, and a fixture `requirements*.txt` that a file outside the fixture installs by name stays reported.
+- **v2.10.1 (2026-12-07)** — **A deleted or moved lock file's findings can close (FIXPR_WORKFLOW_E2E.md G11).** A
+  `trivy-fs` run of the repository ROOT now also carries `coverage.tree`: the commit, and every tracked dependency
+  file at that commit (`git ls-tree`, filtered by the file-name `patterns` it lists). The server retires a finding
+  whose file is not a scanned target only when the upload is `--scan-scope full`, the run's `revisionId` is that
+  commit and the file is absent from the listing. A subdirectory scan, a diff scan or an unreadable git tree sends
+  no listing, and the server holds as before.
+- **v2.10.0 (2026-12-06)** — **Fix-PR workflow end to end (FIXPR_WORKFLOW_E2E.md G4, G5, G7, G8).** Gates 4-5 install
+  the way the image does and never test a version other than the target (`test_ladder.py`, `target_mismatch`).
+  `pr_set_order.py` orders a PR set. `vet_case.py` takes the plan record as documented (`record_group`). The
+  target-line claim names the target the plan takes; `pr-text --probe` carries the run's gates 4-5.
 
 - **v2.9.0 (2026-11-05)** — **Follow-up commits on an open fix PR (EM D-22).** `remediation_apply.py --follow-up
   --check | --push`: the plan as approved now, built on the PR's head, verified by the platform over GitHub's diff

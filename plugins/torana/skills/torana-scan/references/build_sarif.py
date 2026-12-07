@@ -674,6 +674,140 @@ def _stamp_reachability_inner(runs, repo, commit, repo_key, *, now=None) -> int:
     return stamped
 
 
+#: G12. DIRECTORY names that hold test fixtures / test data (exact, case-sensitive path SEGMENTS, never the
+#: file's own name). Deliberately short: `tests/` is NOT here (a `tests/requirements.txt` CI installs is real),
+#: nor `test_data` / `sample-data` / `examples` (seen holding shipped sample apps and real config; add a name only
+#: with a measured case).
+FIXTURE_DIR_SEGMENTS = ("fixtures", "__fixtures__", "testdata")
+#: The reason written into `coverage.excluded` for a file left out by this policy.
+FIXTURE_REASON = "test fixture"
+
+
+def is_fixture_path(rel: str) -> bool:
+    """True when a DIRECTORY segment of `rel` is a fixture directory (`**/fixtures/**`, `**/testdata/**`, …)."""
+    parts = [p for p in str(rel or "").replace("\\", "/").split("/") if p and p != "."]
+    return any(p in FIXTURE_DIR_SEGMENTS for p in parts[:-1])
+
+
+def _fixture_installed_by(repo: str, rel: str) -> List[Dict[str, Any]]:
+    """The files OUTSIDE every fixture tree that install the requirements file `rel` by name (`-r`, `pip install
+    -r`, a CI workflow): such a file is installed by people or CI, so it stays reported (negative control)."""
+    if not repo or not os.path.isdir(repo) or not re.match(r"^requirements[^/]*\.(txt|in)$", rel.rsplit("/", 1)[-1]):
+        return []
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    from lock_provenance import requirements_readers
+    return [r for r in requirements_readers(repo, rel) if not is_fixture_path(str(r.get("file") or ""))]
+
+
+def _drop_fixture_results(runs: List[Dict[str, Any]], repo: str) -> List[Dict[str, Any]]:
+    """Leave out every SCA result found in a manifest or lock file under a test-fixture tree; return one record per
+    file left out.
+
+    ⛔ WHY (FIXPR_WORKFLOW_E2E G12). A repository may keep whole sample repositories under `tests/fixtures/`
+    (`code_walker/repo/uv.lock`, `fixture-repo/requirements.txt`, …). A filesystem scan reported their pins as
+    findings in the repository (sarif 015S6K26JOQGB34MUL: all 100 Trivy results), so a member verdicted
+    `package_not_shipped` reopened on every scan. Nothing builds, installs or ships a fixture.
+
+    ⭐ VISIBLE, NOT SILENTLY MISSING. Every fixture file is listed in the run's `coverage.excluded` as
+    `{path, reason: "test fixture", results_left_out}`, and the console prints a NOTE per file.
+    ⭐ CLOSABLE, NO SERVER CHANGE. Like G1, the file STAYS in `coverage.targets` (the engine did examine it; the
+    results are left out by a recorded policy), so the server's push-path retirement (`push_adjudication.sca_hold`)
+    retires a finding an earlier scan raised from it as `disappeared`.
+    ⚠️ KEPT: a fixture `requirements*.txt` that a file outside every fixture tree installs by name (CI, a Makefile,
+    another requirements file); results with no path; container runs (an image is what ships); non-SCA results.
+    """
+    out: List[Dict[str, Any]] = []
+    installed: Dict[str, List[Dict[str, Any]]] = {}
+
+    def _installed(rel: str) -> bool:
+        if rel not in installed:
+            installed[rel] = _fixture_installed_by(repo, rel)
+        return bool(installed[rel])
+
+    for run in runs:
+        torana_run = run.setdefault("properties", {}).setdefault("torana", {})
+        cov = torana_run.get("coverage") if isinstance(torana_run.get("coverage"), dict) else None
+        kept, dropped = [], defaultdict(int)
+        for r in run.get("results") or []:
+            torana = (r.get("properties") or {}).get("torana") or {}
+            path = _result_path(r)
+            sca = bool(torana.get("package")) and (str(torana.get("scan_type") or "").upper() == "SCA"
+                                                   or bool(torana.get("cve_id")))
+            if not sca or torana.get("image") or not path:
+                kept.append(r)
+                continue
+            rel = os.path.relpath(path, repo) if os.path.isabs(path) else path
+            if is_fixture_path(rel) and not _installed(rel):
+                dropped[rel] += 1
+            else:
+                kept.append(r)
+        # Every fixture target is listed, also one with no results today (the same rule skips it).
+        files = dict(dropped)
+        for t in (cov or {}).get("targets") or []:
+            t_path = t.get("path") if isinstance(t, dict) else t
+            if isinstance(t_path, str) and t_path not in files and is_fixture_path(t_path) and not _installed(t_path):
+                files[t_path] = 0
+        if dropped:
+            run["results"] = kept
+        if files:
+            recs = [{"path": f, "reason": FIXTURE_REASON, "results_left_out": n} for f, n in sorted(files.items())]
+            # ⚠️ Never CREATE a coverage block: a block without its counts reads as truncated on the server.
+            (cov if cov is not None else torana_run)["excluded"] = recs
+            out.extend(recs)
+    return out
+
+
+def _drop_unshipped_lock_results(runs: List[Dict[str, Any]], repo: str) -> List[Dict[str, Any]]:
+    """Leave out every SCA result found in a lock or pin file the build never reads; return one record per file.
+
+    ⛔ WHY (FIXPR_WORKFLOW_E2E G1). A service whose Dockerfile installs `pyproject.toml` (`uv-pip-install -e .`) on a
+    base image never reads its `uv.lock`, yet a filesystem scan reported the lock's versions as findings in the
+    repository, and the platform called them shipped. The fix-PR planner proves the image never reads the lock and
+    declines every fix to it (`lock_not_shipped`), so those findings could never be closed by any fix.
+
+    ⭐ ONE ANSWER: the planner's own function (`lock_provenance.lock_shipped`), never a second copy. Only `not_used`
+    leaves a result out; `used` and `unknown` (no Dockerfile, a nested file, `make`, a script, a `$VAR` install, a
+    manifest naming the file) keep it. What ships is still reported: the image scan reports the image's packages and
+    the manifest stays scanned.
+
+    ⭐ CLOSABLE. The file stays in the run's `coverage.targets` (the scan DID examine it), so the server's push-path
+    retirement (`push_adjudication.sca_hold`) retires a finding an earlier scan raised from it as `disappeared`.
+    A container run (its results name an image) is never touched: an image is what ships.
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    from lock_provenance import NOT_USED, is_lock_file, lock_shipped   # ⭐ the planner's rule R1, beside this script
+    verdicts: Dict[str, Dict[str, Any]] = {}
+    out: List[Dict[str, Any]] = []
+    for run in runs:
+        kept, dropped = [], defaultdict(int)
+        for r in run.get("results") or []:
+            torana = (r.get("properties") or {}).get("torana") or {}
+            path = _result_path(r)
+            sca = bool(torana.get("package")) and (str(torana.get("scan_type") or "").upper() == "SCA"
+                                                   or bool(torana.get("cve_id")))
+            if not sca or torana.get("image") or not path or not is_lock_file(path):
+                kept.append(r)
+                continue
+            rel = os.path.relpath(path, repo) if os.path.isabs(path) else path
+            if rel not in verdicts:
+                verdicts[rel] = lock_shipped(repo, rel)
+            if verdicts[rel]["state"] == NOT_USED:
+                dropped[rel] += 1
+            else:
+                kept.append(r)
+        if dropped:
+            run["results"] = kept
+            recs = [{"file": f, "state": "not_shipped", "results_left_out": n, "why": verdicts[f]["why"],
+                     "evidence": verdicts[f]["evidence"]} for f, n in sorted(dropped.items())]
+            run.setdefault("properties", {}).setdefault("torana", {})["not_shipped_files"] = recs
+            out.extend(recs)
+    return out
+
+
 def _merge_native_sarif(
     runs: List[Dict[str, Any]],
     engine: str,
@@ -817,6 +951,14 @@ def main() -> int:
               file=sys.stderr)
         return 2
 
+    # ⭐ G12: a manifest under a test-fixture tree ships nothing either (listed in coverage.excluded).
+    for rec in _drop_fixture_results(runs, args.repo):
+        print(f"NOTE: {rec['results_left_out']} SCA result(s) in {rec['path']} not reported: "
+              f"{rec['reason']} (coverage.excluded).", file=sys.stderr)
+    # ⭐ G1: a lock the build never reads ships nothing, so its versions are not findings in the repository.
+    for rec in _drop_unshipped_lock_results(runs, args.repo):
+        print(f"NOTE: {rec['results_left_out']} SCA result(s) in {rec['file']} not reported: the build never reads "
+              f"it ({rec['why']}).", file=sys.stderr)
     # The flagged file's blob id at the scanned commit, from this checkout (auto re-triage § 5.2.3).
     _stamp_file_blobs(runs, args.repo, commit)
     # torana-scan's reachability answer per SAST / SCA result, at the same commit (DS3 § 3.4.6).
