@@ -752,8 +752,14 @@ If orphaned rows remain, ask your Torana contact to run the platform-wide cleanu
 ### Knowledge consent — may Atlas read this source?
 
 Atlas builds knowledge from a source only with the **tenant's** consent, per source and scope:
-`read_contents` (fetch beyond the synced metadata; a code host: clone) and `model_processing` (an AI model may
-read the source to write knowledge). A pushed-data **type** (e.g. `sarif`) is a source too, off by default.
+`read_contents` (fetch beyond the synced metadata and index it with **no model**; a code host: clone, code index,
+call graph) and `model_processing` (an AI model may read the source to write knowledge, e.g. a repository's skill; a
+code host needs `read_contents` too). A repository with `read_contents` only is indexed and its skill waits
+("Waiting for consent") until `model_processing` is granted. With `read_contents` only, STRUCTURED answers from the
+index work (`torana atlas reachability`: verdict, certainty, file:line, symbol names; the API-diff call-site check),
+while anything returning CODE TEXT (snapshot files and anchors, the code walker, exports, bundles) answers
+`consent_missing` until `model_processing` is granted.
+A pushed-data **type** (e.g. `sarif`) is a source too, off by default; it offers `model_processing` only.
 ⛔ Consent is the tenant's own decision: `get|sources|history|grant|revoke` need the `atlas:consent` permission and
 a caller who belongs to the tenant; anyone else is refused (exit 4, `tenant_owned`). Never grant on someone's behalf
 "to unblock"; ask the person who owns the decision. Writes are append-only rows; `history` shows who changed what.

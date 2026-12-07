@@ -13,13 +13,14 @@ THE ONE QUESTION, per package: does the fix change what we DECLARE, or only what
                      PARENTS' ranges: that is measured per parent (`parents_admit`, `override_forced`), never assumed
   class 3            a declaration in scope blocks it (an exact pin, a range too narrow): edit that line, then
                      recompile. Also the removal sub-case: no fix is published, the package is declared here, and the
-                     import scan says `not_imported`
+                     import scan says `not_imported`. An UPPER BOUND the scanned lock reads is lifted (`upper_bound`,
+                     C2): planned like any class-3 edit, accepted only by a person (`approve --accept-bound-lift`)
   not_declared_here  no manifest or lock in scope declares or resolves it: the lever is outside these trees (an OS
                      package is a base rebuild, class 1)
   declined           the facts cannot decide, and the reason says which fact is missing. `policy.admits` returning
                      None, a lock that resolves another version than the one scanned, an unreadable manifest, no
-                     published fix, or (`edit_needs_human`) a blocking declaration with no mechanical rewrite, such
-                     as an upper bound below the fix. ⛔ A decline is never a guess, and never a class
+                     published fix, or (`edit_needs_human`) a blocking declaration with no mechanical rewrite or lift,
+                     such as an exclusion of the fix itself or a bound in a file the scanned lock does not read. ⛔ A decline is never a guess, and never a class
 
 ⭐ THE SCOPE IS SEVERAL TREES, NOT ONE. A service image is built from more than its own checkout: A company's services
 often install a shared base-image lock (the pip-compile output of a `requirements.in`) and then their own
@@ -303,10 +304,16 @@ def lock_check_pass(rows: List[Dict[str, Any]], roots: List[Root], scratch: str,
 
 class Root:
     """One tree in scope: its label (the path from `--repo`'s parent, so `deploy/base-image`), its
-    manifest records, and its commit when it is a git checkout."""
+    manifest records, and its commit when it is a git checkout.
 
-    def __init__(self, path: str, label: str, primary: bool, commit: Optional[str] = None):
+    ⭐ F14: `label` is an INTERNAL KEY (`by_label`, `resolve.repo`, `edits[].repo`, `scope[].repo`) and is derived
+    from the checkout's FOLDER, so it is whatever the developer named the folder (`p2-fe-fasturi`). `name` is what a
+    person reads in a `file:line` pointer: the repository (`tree_name`). Never key on `name`; never print `label`."""
+
+    def __init__(self, path: str, label: str, primary: bool, commit: Optional[str] = None,
+                 name: Optional[str] = None):
         self.path, self.label, self.primary = path, label, primary
+        self.name = name or label
         self.records = manifests.read_manifests(path)
         self.commit = commit or _git_head(path)
         self._requirements: Optional[List[Dict[str, Any]]] = None
@@ -375,8 +382,23 @@ def _label(path: str, repo: str) -> str:
     return os.path.relpath(path, os.path.dirname(repo))
 
 
+def tree_name(path: str, label: str) -> str:
+    """F14: the tree as a reviewer knows it: the `origin` remote's repository name, plus the tree's path inside the
+    repository (`deploy-repo/base-image`). The folder `label` only when there is no remote: P2's PR body said
+    `p2-fe-fasturi/package-lock.json:9276`, a folder on one laptop, for `web-app/package-lock.json:9276`."""
+    url = (_git(path, "remote", "get-url", "origin") or "").strip() if os.path.isdir(path) else ""
+    short = re.split(r"[/:]", url.rstrip("/"))[-1] if url else ""
+    short = short[:-4] if short.endswith(".git") else short
+    if not short:
+        return label
+    top = _git(path, "rev-parse", "--show-toplevel")
+    prefix = os.path.relpath(os.path.realpath(path), os.path.realpath(top)) if top else "."
+    return short if prefix == "." else f"{short}/{prefix}"
+
+
 def _ptr(root: Root, rec: Dict[str, Any]) -> str:
-    return f"{root.label}/{rec['file']}:{rec['line']}"
+    """A human-facing `file:line` pointer: names the REPOSITORY (`root.name`, F14), never the checkout folder."""
+    return f"{root.name}/{rec['file']}:{rec['line']}"
 
 
 # ── versions, through the policy (never a second comparator) ─────────────────────────
@@ -917,8 +939,15 @@ def _walk_to_clean_target(a: Dict[str, Any], tl: Dict[str, Any], vulns, advisori
     if skipped:
         tl["skipped_newly_affected"] = skipped
         names = ", ".join(f"{s['version']} ({', '.join(s['advisories'])})" for s in skipped)
-        tl["claim"] += (f"; stepped past {names}, which would add an advisory the installed version does not have, "
-                        f"to {tl['target']}, the lowest version on the line that clears every finding and adds none")
+        # ⛔ G8 (2026-12-06): the claim LEADS WITH THE TARGET THE PLAN TAKES. It used to keep `target_line`'s opening
+        # "the target 1.95.1 is the lowest version …" and only append "stepped past … to 1.100.4", so a PR whose edit
+        # said 1.100.4 began its reasoning with another version named as "the target".
+        first_words = tl["claim"]
+        if first_words.startswith(f"the target {first} "):
+            first_words = f"{first} " + first_words[len(f"the target {first} "):]
+        tl["claim"] = (f"the target {tl['target']} is the lowest version on the {tl.get('target_line') or 'same'} "
+                       f"line that clears every finding and adds no advisory of its own: {first_words}; stepped past "
+                       f"{names}, which would add an advisory the installed version does not have")
 
 
 def target_line_pass(aggs: List[Dict[str, Any]], mode: str,
@@ -1227,7 +1256,7 @@ def runtime_floor_pass(rows: List[Dict[str, Any]], roots: List[Root], mode: str,
         # (compiled `--python-version 3.13`, installed by `FROM python:3.13.3-slim`) was declined on the deploy
         # tool's own `pyproject.toml` (`>=3.9`), a package that never installs litellm.
         lock_rt = lock_runtime(root, (row.get("resolve") or {}).get("file"), eco)
-        rf = runtime_floor(eco, row["package"], row["target"], lock_rt or project_runtime(root, eco), root.label, tm)
+        rf = runtime_floor(eco, row["package"], row["target"], lock_rt or project_runtime(root, eco), root.name, tm)
         row["runtime_floor"] = rf
         if rf["admits"] is False:
             declined = _declined(row, f"{rf['claim']} (class 5, read before any resolve)",
@@ -1298,6 +1327,8 @@ def _aggregate(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             a["no_fix"] += 1
         if f.get("alert_id"):
             a["alert_ids"].append(f["alert_id"])
+        if f.get("set_here") and f["set_here"] not in a.setdefault("set_here", []):
+            a["set_here"].append(f["set_here"])          # C1: the Atlas says this scope sets the shipped version
         a["_flaws"].append((f.get("alert_id"), str(f["fixed"]) if f.get("fixed") else None))
     for a in by.values():
         a["flaws"] = len(a["fixes"]) + a["no_fix"]
@@ -1335,6 +1366,456 @@ def _declined(a: Dict[str, Any], why: str, evidence: List[str], code: str) -> Di
     return {**a, "verdict": DECLINED, "decline": code, "why": why, "evidence": evidence}
 
 
+def _below_target(eco: str, pkg: str, target: Optional[str], roots: List[Root], but: Tuple = ()) -> List[str]:
+    """Every declaration in scope that does not admit `target`, as `repo/file:line `spec``: the stale pins a person
+    must also move. `but` = (root label, file, line) left out (the pin the decline is about)."""
+    if not target:
+        return []
+    out = []
+    for r in roots:
+        for d in manifests.declared(r.records, eco, pkg):
+            if (r.label, d["file"], d["line"]) == but:
+                continue
+            if policy.admits(eco, d["version_spec"], target, d.get("syntax")) is False:
+                out.append(f"{_ptr(r, d)} `{d['version_spec']}`")
+    return out
+
+
+def _scanned_from_elsewhere(a: Dict[str, Any], roots: List[Root], conflict) -> Optional[Dict[str, Any]]:
+    """⭐ G1 + G9: WHERE the scanned version comes from, when our build manifest rejects it (`conflict`, the caller's
+    test). None = the old answer (`declaration_conflict`) stands.
+
+    (a) Every lock in scope that resolves the scanned version is a lock the image never reads (`lock_provenance`,
+        the scanner's own rule): `lock_not_shipped`. Measured on agent-builder after the fix merged: `uv.lock` still
+        resolved litellm 1.74.15.post2 against `pyproject.toml:20 ==1.100.4`, and the row read "a resolver conflict".
+    (b) The scanned version comes from a REQUIREMENTS FILE of its own: an exact pin that resolves it
+        (`scripts/standalone/requirements.txt:26 ==1.97.0`), or, with no lock resolving it at all, a specifier that
+        admits it and excludes the target (agent-builder's root `requirements.txt:25 >=1.74.7,<1.75.0`, installed by
+        developers through `requirements-dev.txt:2 -r requirements.txt` after its uv.lock was deleted): `stale_pin`
+        (`_stale_pin`). Before, the row was folded into the build manifest's conflict.
+    (a) is never planned: it changes nothing that ships. (b) is planned as a manifest edit a PERSON accepts."""
+    eco, pkg, installed, target = a["ecosystem"], a["package"], a["installed"], a["target"]
+    at = [(r, x) for r in roots for x in _resolutions(r, eco, pkg)
+          if installed and same_version(eco, installed, x["version"])]
+    c_r, c_d = conflict[0]
+    if not at:
+        # ⭐ G9 (b), a RANGE: nothing resolves the scanned version, so a requirements file whose specifier admits it
+        # is where an install got it. Only one that excludes the target is a source: a range that already admits the
+        # fix needs no edit, and claiming it would plan a no-op.
+        sources = [(r, d) for r, d in _requirement_decls(roots, eco, pkg)
+                   if installed and policy.admits(eco, d["version_spec"], installed, d.get("syntax")) is True
+                   and target and policy.admits(eco, d["version_spec"], target, d.get("syntax")) is False]
+        return _stale_pin(a, roots, conflict, sources) if sources else None
+    prov = [(r, x, _lockprov.lock_shipped(r.path, x["file"])) for r, x in at]
+    if all(p["state"] == _lockprov.NOT_USED for _, _, p in prov):
+        files = ", ".join(f"{r.name}/{x['file']}" for r, x, _ in prov)
+        stale = _below_target(eco, pkg, target, roots)
+        why = (f"the scanned {installed} comes only from {files}, which the image never reads ({prov[0][2]['why']}); "
+               f"{_ptr(c_r, c_d)} already declares `{c_d['version_spec']}`. Nothing that ships carries it: torana-scan "
+               f"no longer reports findings in a lock the build never reads, and the platform retires them at the "
+               f"next repository scan" + (f". Declarations still below {target}: {'; '.join(stale)}" if stale else ""))
+        return _declined(a, why, [f"{r.name}/{e}" for r, _, p in prov for e in p["evidence"]]
+                         + (a.get("ignored_declarations") or []), "lock_not_shipped")
+    pins = [(r, x) for r, x, _ in prov if x.get("lock_format") == "requirements"]
+    if not pins:
+        return None
+    sources = [(r, next((d for d in manifests.declared(r.records, eco, pkg)
+                         if (d["file"], d["line"]) == (x["file"], x["line"])),
+                        {"file": x["file"], "line": x["line"], "version_spec": f"=={x['version']}", "syntax": "pep508",
+                         "manifest_kind": "requirements"})) for r, x in pins]
+    return _stale_pin(a, roots, conflict, sources)
+
+
+# ── G9: a stale pin or range in a requirements file, planned as an edit a person accepts ─────────────────────
+
+def next_cap(eco: str, target: str) -> Optional[str]:
+    """The upper bound a rewritten cap takes: the target's next MAJOR (`1.100.4` → `2`), or for a 0.x target its next
+    MINOR (`0.5.3` → `0.6`), where semver says breaking changes go. None when `target` has no numeric release."""
+    m = re.match(r"^v?(\d+)(?:\.(\d+))?", str(target or "").strip())
+    if not m:
+        return None
+    major, minor = int(m.group(1)), int(m.group(2) or 0)
+    return str(major + 1) if major > 0 else f"0.{minor + 1}"
+
+
+_CLAUSE = re.compile(r"^(===|==|~=|>=|<=|!=|>|<)\s*(\S+)$")
+
+
+def exact_pin(eco: str, spec: str, syntax: str = "") -> bool:
+    """True when `spec` is ONE exact pin (`==1.100.4` / `===1.100.4`, not a wildcard): the repository's own pin style
+    for that package (F2)."""
+    if eco != "pypi" or (syntax or "pep508") != "pep508":
+        return False
+    parts = [p.strip() for p in (spec or "").split(",") if p.strip()]
+    m = _CLAUSE.match(parts[0]) if len(parts) == 1 else None
+    return bool(m) and m.group(1) in ("==", "===") and not m.group(2).endswith(".*")
+
+
+def stale_pin_spec(eco: str, spec: str, syntax: str, target: str,
+                   exact: bool = False) -> Tuple[Optional[str], Optional[str]]:
+    """(the specifier rewritten to admit `target` and nothing below it, or None with why). ⭐ G9's REWRITE RULE, for a
+    requirements-file specifier a PERSON accepts (`stale_pin`), never for the build manifest (`propose_spec` stays
+    the rule there, and refuses an upper bound):
+
+      `==old` / `===old`        → `==target` / `===target`   (an exact pin stays exact)
+      `>=x` / `>x`              → `>=target`                 (the floor rises to the fix: no fresh install can
+                                                              resolve a vulnerable version)
+      `<y` / `<=y` excluding it → `<next major` (`<2` for 1.100.4; `<0.6` for 0.5.3), the cap a semver range keeps;
+                                  a cap that already admits the target is kept as written
+      `~=x` excluding it        → `~=target`                 (same compatible-release precision, at the fix)
+      `==x.*` excluding it      → `==<target at the same depth>.*`, plus the `>=target` floor
+      `!=target`                → dropped; any other `!=` is kept
+      no floor at all           → `>=target` is added first
+    So `>=1.74.7,<1.75.0` → `>=1.100.4,<2`. A floor already ABOVE the target, or a clause this rule does not know,
+    is refused (None + why). npm and non-pep508 syntaxes use `propose_spec`.
+
+    ⭐ F2 `exact`: the repository's BUILD MANIFEST pins this package exactly (`pyproject.toml` `==1.100.4`), so the
+    rewrite follows the repository's own style: `==target`, never a float (`>=1.100.4,<2` beside an exact build pin
+    was flagged by the AI review: a fresh install of the file could resolve a version the build never tested)."""
+    if eco != "pypi" or (syntax or "pep508") != "pep508":
+        return propose_spec(eco, spec, syntax, target)
+    if exact:
+        return f"=={target}", None
+    parts = [p.strip() for p in (spec or "").split(",") if p.strip()]
+    cap = next_cap(eco, target)
+    out: List[str] = []
+    floor = False
+    for p in parts:
+        m = _CLAUSE.match(p)
+        if not m:
+            return None, f"`{p}` is not a version clause this rewrite knows"
+        op, v = m.groups()
+        if op in ("==", "===") and not v.endswith(".*"):
+            return f"{op}{target}", None
+        if op in (">=", ">"):
+            if policy.admits(eco, p, target) is False:
+                return None, f"`{p}` is a floor above the fix {target}: not a stale pin"
+            if not floor:
+                out.insert(0, f">={target}")
+                floor = True
+        elif op in ("<", "<="):
+            if policy.admits(eco, p, target) is False:
+                if cap is None:
+                    return None, f"no next major for {target}"
+                out.append(f"<{cap}")
+            else:
+                out.append(p)
+        elif op == "~=":
+            if policy.admits(eco, p, target) is False:
+                out.insert(0, f"~={target}")
+                floor = True
+            else:
+                out.append(p)
+        elif op == "==":                                    # a wildcard, `==1.74.*`
+            if policy.admits(eco, p, target) is False:
+                depth = len(v[:-2].split("."))
+                out.append("==" + ".".join(target.split(".")[:depth]) + ".*")
+            else:
+                out.append(p)
+        elif op == "!=":
+            if policy.admits(eco, p, target) is not False:
+                out.append(p)
+    if not floor:
+        out.insert(0, f">={target}")
+    new = ",".join(dict.fromkeys(out))
+    if policy.admits(eco, new, target) is not True:
+        return None, f"the rewrite `{new}` does not admit {target}"
+    return new, None
+
+
+def _requirement_decls(roots: List[Root], eco: str, pkg: str) -> List[Tuple[Root, Dict[str, Any]]]:
+    """Every requirements-FILE declaration of `pkg` in scope (`manifest_kind: requirements`: never a build manifest,
+    never a pip-compile input, whose edit needs a recompile), PLUS the ones in files pulled in through `-r` / `-c`
+    that the manifest reader did not read (it reads only `requirements*` names: `-r base.txt` would be missed)."""
+    out = [(r, d) for r in roots for d in manifests.declared(r.records, eco, pkg)
+           if d.get("manifest_kind") == "requirements"]
+    if eco != "pypi":
+        return out
+    want = normalize(pkg)
+    for r in roots:
+        read = {x["file"] for x in r.records if x.get("kind") == "manifest_file"}
+        todo = [(x["file"], 0) for x in r.records
+                if x.get("kind") == "manifest_file" and x.get("manifest_kind") == "requirements"]
+        seen = set(read)
+        while todo:
+            rel, depth = todo.pop(0)
+            try:
+                with open(os.path.join(r.path, rel), encoding="utf-8", errors="replace") as fh:
+                    lines = fh.readlines()
+            except OSError:
+                continue
+            if rel not in read:
+                for n, name, spec in manifests.parse_requirements(lines):
+                    if name == want and spec:
+                        out.append((r, {"file": rel, "line": n, "version_spec": spec, "syntax": "pep508",
+                                        "manifest_kind": "requirements", "group": "include", "package": want}))
+            if depth >= 5:
+                continue
+            for line in lines:
+                for m in _lockprov._INCLUDE.finditer(line.split(" #", 1)[0]):
+                    tok = m.group(1)
+                    inc = os.path.normpath(os.path.join(os.path.dirname(rel), tok))
+                    if "$" in tok or os.path.isabs(tok) or inc.startswith("..") or inc in seen \
+                            or os.path.islink(os.path.join(r.path, inc)) \
+                            or not os.path.isfile(os.path.join(r.path, inc)):
+                        continue
+                    seen.add(inc)
+                    todo.append((inc, depth + 1))
+    return out
+
+
+def _who_reads(r: Root, rel: str) -> str:
+    """Words for a reviewer: does the image install `rel`, and who else does (G9)."""
+    lp = _lockprov.lock_shipped(r.path, rel)
+    readers = _lockprov.requirements_readers(r.path, rel)
+    image = {"used": "the image installs it", "not_used": "the image does not install it",
+             "installed_by_developers": "the image does not install it"}.get(lp["state"],
+                                                                            "whether the image installs it is unknown")
+    because = str(lp["why"]).split(", but developers install it", 1)[0]     # the readers are named below
+    via = []
+    for x in readers[:3]:
+        # One step up the chain: `requirements-dev.txt:2 -r requirements.txt` is itself installed by README:54.
+        upstream = _lockprov.requirements_readers(r.path, str(x["file"]))[:2] \
+            if _lockprov._REQUIREMENTS.match(os.path.basename(str(x["file"]))) else []
+        ups = ", ".join(f"{u['file']}:{u['line']}" for u in upstream)
+        via.append(f"{x['file']}:{x['line']} `{x['text']}`" + (f" (itself installed by {ups})" if ups else ""))
+    who = (f"developers install it through {'; '.join(via)}" if via
+           else "nothing in the repository names it in an install line")
+    return f"{image} ({because}); {who}"
+
+
+#: The acknowledgement a person gives to accept a stale-pin edit (DF `needs_ack`, `approve --accept-stale-pin`).
+STALE_PIN_ACK = "stale_pin"
+
+
+def _stale_pin(a: Dict[str, Any], roots: List[Root], conflict, sources: List[Tuple[Root, Dict[str, Any]]]
+               ) -> Dict[str, Any]:
+    """⭐ G9: the scanned version comes from a requirements file of its own (`sources`), not from what the build
+    manifest (`conflict[0]`) installs. The fix is an edit of EVERY requirements-file declaration in scope that
+    excludes the target (`stale_pin_spec`), so no install path is left behind.
+
+    PLANNED, as a manifest edit (class 3) on the requirements file(s), resolve `lock_format: requirements` (the
+    edit IS the resolution; a range is judged by its new floor at gate 1). ⛔ BUT NEVER WITHOUT A PERSON: the row
+    carries `stale_pin`, the proposal carries it per package, and DF turns it into the `stale_pin` acknowledgement,
+    which a system approval never gives (a person runs `approve --accept-stale-pin`). The file is not what the image
+    installs, so whether to move it, or delete it, is a decision, not a mechanical fix.
+
+    Declined `stale_pin` (the old answer, edits kept with `needs_human`) when there is no target, a declaration has
+    no rewrite, or the build manifest ALSO excludes the target (then this edit alone fixes nothing)."""
+    eco, pkg, installed, target = a["ecosystem"], a["package"], a["installed"], a["target"]
+    c_r, c_d = conflict[0]
+    src_keys = {(r.label, d["file"], d["line"]) for r, d in sources}
+    decls = list(sources) + [(r, d) for r, d in _requirement_decls(roots, eco, pkg)
+                             if (r.label, d["file"], d["line"]) not in src_keys and target
+                             and policy.admits(eco, d["version_spec"], target, d.get("syntax")) is False]
+    edits: List[Dict[str, Any]] = []
+    # ⭐ F2: the build manifest's own pin style for this package. An exact build pin makes every rewrite exact.
+    exact = exact_pin(eco, c_d["version_spec"], c_d.get("syntax") or "")
+    for r, d in decls:
+        e: Dict[str, Any] = {"repo": r.label, "file": d["file"], "line": d["line"], "action": "bump",
+                             "from": d["version_spec"], "to": None, "syntax": d.get("syntax") or ""}
+        if target:
+            new, hint = stale_pin_spec(eco, d["version_spec"], d.get("syntax") or "", target, exact=exact)
+            e["to"] = new
+            if hint:
+                e["needs_human"] = hint
+        if e not in edits:
+            edits.append(e)
+    edits.sort(key=lambda e: (e["repo"], e["file"], e["line"]))
+    src_words = "; ".join(f"{_ptr(r, d)} `{d['version_spec']}`" for r, d in sources)
+    root_of = {r.label: r for r in roots}
+    reads = {}
+    for e in edits:
+        reads.setdefault((e["repo"], e["file"]), f"{e['repo']}/{e['file']}: {_who_reads(root_of[e['repo']], e['file'])}")
+    manifest_ok = bool(target) and policy.admits(eco, c_d["version_spec"], target, c_d.get("syntax")) is not False
+    other = [s for s in _below_target(eco, pkg, target, roots)
+             if not any(s.startswith(f"{e['repo']}/{e['file']}:{e['line']} ") for e in edits)
+             and not s.startswith(f"{_ptr(c_r, c_d)} ")]
+    evidence = ([f"the scanned {installed} comes from {src_words}, a requirements file of its own: "
+                 f"{_ptr(c_r, c_d)} `{c_d['version_spec']}` (what the build installs) does not govern it"]
+                + list(reads.values())
+                + [f"{e['repo']}/{e['file']}:{e['line']} `{e['from']}` excludes the fix {target}" for e in edits]
+                + (a.get("ignored_declarations") or []))
+    stuck = [e for e in edits if e.get("needs_human") or not e.get("to")]
+    if not target or stuck or not manifest_ok:
+        for e in edits:
+            e.setdefault("needs_human", "a requirements file outside the build's lock: a person makes and tests "
+                                        "this edit")
+        reason = ("no fix is published to move it to" if not target
+                  else f"{_ptr(c_r, c_d)} `{c_d['version_spec']}` also excludes {target}, so this edit alone fixes "
+                       f"nothing" if not manifest_ok
+                  else "; ".join(f"{e['repo']}/{e['file']}:{e['line']} {e.get('needs_human')}" for e in stuck))
+        why = (f"the scanned {installed} comes from {src_words}, an install of its own that {_ptr(c_r, c_d)} "
+               f"`{c_d['version_spec']}` does not govern; {reason}"
+               + (f". Declarations also below {target}: {'; '.join(other)}" if other else ""))
+        first = sources[0]
+        return _declined({**a, "edits": edits, "pin": _ptr(*first)}, why, evidence, "stale_pin")
+    files = list(dict.fromkeys((e["repo"], e["file"]) for e in edits))
+    lines = {(e["repo"], e["file"]): e["line"] for e in reversed(edits)}
+    locks_ = [{"repo": rp_, "file": f, "line": lines[(rp_, f)], "lock_format": "requirements"} for rp_, f in files]
+    words = (f"{pkg} {installed} comes from {src_words}, not from what the build installs ({_ptr(c_r, c_d)} "
+             f"`{c_d['version_spec']}`). This moves every requirements file in scope that excludes the fix "
+             f"{target}: " + "; ".join(f"{e['repo']}/{e['file']}:{e['line']} `{e['from']}` → `{e['to']}`"
+                                       for e in edits)
+             + ". " + " ".join(f"{w}." for w in reads.values())
+             + (f" Also below {target}, not edited here: {'; '.join(other)}." if other else ""))
+    return {**a, "verdict": CLASS_DECLARATION,
+            "resolve": {"repo": files[0][0], "file": files[0][1], "lock_format": "requirements"},
+            "locks": locks_, "dev_only": False, "declared_here": any(r.primary for r, _ in decls),
+            "scanned_copies": [{"nested_under": [], "version": installed}],
+            "edits": edits, "evidence": evidence,
+            # ⛔ No `file` keys in here: DF's path check reads every `file` in a planner row as a manifest path.
+            "stale_pin": {"ack": STALE_PIN_ACK, "sources": [f"{_ptr(r, d)} `{d['version_spec']}`" for r, d in sources],
+                          "build_manifest": f"{_ptr(c_r, c_d)} `{c_d['version_spec']}`",
+                          "installed_by": list(reads.values()), "also_below": other, "words": words}}
+
+
+# ── C2: an upper bound that keeps out the fix, lifted on a person's acceptance ─────────────────────────────────
+
+#: The acknowledgement a person gives to accept a bound lift (DF `needs_ack`, `approve --accept-bound-lift`).
+UPPER_BOUND_ACK = "upper_bound"
+
+
+def _release_parts(v: str) -> List[int]:
+    m = re.match(r"^v?(\d+(?:\.\d+)*)", str(v or "").strip())
+    return [int(x) for x in m.group(1).split(".")] if m else []
+
+
+def crosses_major(installed: Optional[str], target: Optional[str]) -> bool:
+    """True when `installed` → `target` changes the MAJOR (or, on 0.x, the MINOR): where semver puts breaking
+    changes, and where an upgrade needs its API diff read (FIX_KNOWLEDGE_CONVERGENCE D6)."""
+    a, b = _release_parts(installed or ""), _release_parts(target or "")
+    if not a or not b:
+        return False
+    if a[0] != b[0]:
+        return True
+    return a[0] == 0 and (a[1:2] or [0]) != (b[1:2] or [0])
+
+
+def lift_bound_spec(eco: str, spec: str, syntax: str, target: str) -> Tuple[Optional[str], Optional[str]]:
+    """(the declaration with its upper bound lifted to admit `target`, or None with why), in the declaration's own
+    style: `<1.0` → `>=1.3.1,<2.0` (the cap is written with as many parts as the one it replaces; the floor rises to
+    the fix so no fresh resolve can land on a vulnerable version). The rewrite rule is G9's `stale_pin_spec`."""
+    for p in (spec or "").split(","):
+        m = _CLAUSE.match(p.strip())
+        if m and m.group(1) == "!=" and policy.admits(eco, p.strip(), target) is False:
+            # ⛔ An EXCLUSION of the fix itself names that one release as bad: never lifted, a person changes it.
+            return None, f"`{p.strip()}` excludes the fix {target} by name: an exclusion is not lifted"
+    new, why = stale_pin_spec(eco, spec, syntax, target)
+    if new is None:
+        return None, why
+    old_caps = [m.group(2) for p in (spec or "").split(",") for m in [_CLAUSE.match(p.strip())]
+                if m and m.group(1) in ("<", "<=")]
+    if old_caps:
+        depth = len(old_caps[0].split("."))
+        parts = []
+        for p in new.split(","):
+            m = _CLAUSE.match(p)
+            if m and m.group(1) == "<" and p not in (spec or ""):
+                v = m.group(2).split(".")
+                p = "<" + ".".join(v + ["0"] * max(0, depth - len(v)))
+            parts.append(p)
+        new = ",".join(parts)
+    if policy.admits(eco, new, target, syntax or None) is not True:
+        return None, f"the lifted `{new}` does not admit {target}"
+    return new, None
+
+
+def _governs(e: Dict[str, Any], at: List[Tuple[Root, Dict[str, Any]]]) -> bool:
+    """Does the declaration this edit changes feed a lock that resolves the scanned version? A pip-compile lock
+    names its input (`compiled_from`); a uv / poetry lock reads the manifest beside it. ⛔ Only such a bound is
+    lifted: editing a file the scanned lock never reads changes nothing that lock ships (`_compiled_lock`)."""
+    for r, x in at:
+        if r.label != e["repo"]:
+            continue
+        if x.get("compiled_from"):
+            if os.path.normpath(x["compiled_from"]) == os.path.normpath(e["file"]):
+                return True
+            continue
+        if os.path.dirname(x["file"]) == os.path.dirname(e["file"]):
+            return True
+    return False
+
+
+def _bound_lift(out: Dict[str, Any], edits: List[Dict[str, Any]], stuck: List[Dict[str, Any]],
+                blocking: List[Tuple[Root, Dict[str, Any]]], roots: List[Root],
+                at: List[Tuple[Root, Dict[str, Any]]], evidence: List[str]) -> Optional[Dict[str, Any]]:
+    """⭐ C2 (Bhakta 2026-12-07), mirroring G9's stale pin: the planner PROPOSES lifting an upper bound that keeps out
+    the fix, and a PERSON accepts it. Before, the row was declined `edit_needs_human`; the person edited the
+    manifest by hand, and the next plan then called the lock stale and told them to re-lock by hand, which both
+    skills forbid, so the edit and the re-lock could never be one PR.
+
+    Planned as class 3: the edit `<1.0` → `>=1.3.1,<2.0` (`lift_bound_spec`) plus the lock's ordinary recompile, in
+    ONE group, so the applier writes the manifest edit and the re-lock in one commit through gates 1–5. Whatever
+    must move with it (google-adk for starlette 1.x) comes from the resolver as usual (gate 2 names it). A lift
+    that crosses a major version is an ordinary class-3 bump to the API-diff pass (class 3 or 4 rules).
+
+    ⛔ NEVER WITHOUT A PERSON: the row carries `upper_bound`, the proposal carries it per package, DF turns it into
+    the person-only `upper_bound` acknowledgement (no system approval, no service token), and the PR names who
+    accepted it. None (the decline stands) for npm or another syntax, a bound with no rewrite, or a declaration
+    the scanned lock is not compiled from."""
+    if out["ecosystem"] != "pypi" or not out.get("target"):
+        return None
+    eco, pkg, target, installed = out["ecosystem"], out["package"], str(out["target"]), out.get("installed")
+    by_key = {(r.label, d["file"], d["line"]): (r, d) for r, d in blocking}
+    lifted: List[Dict[str, Any]] = []
+    for e in stuck:
+        if (e.get("syntax") or "pep508") != "pep508" or not _governs(e, at):
+            return None
+        new, _why = lift_bound_spec(eco, e["from"], e.get("syntax") or "", target)
+        if new is None:
+            return None
+        lifted.append({**{k: v for k, v in e.items() if k != "needs_human"}, "to": new})
+    done = {(e["repo"], e["file"], e["line"]): e for e in lifted}
+    new_edits = [done.get((e["repo"], e["file"], e["line"]), e) for e in edits]
+    said: List[str] = []
+    for e in lifted:
+        rd = by_key.get((e["repo"], e["file"], e["line"]))
+        lines = _stated_reason(*rd) if rd else None
+        if lines:
+            said.append(" ".join(str(x).lstrip("#").strip() for x in lines))
+    names = {r.label: r.name for r in roots}
+    lifts = [f"{names.get(e['repo'], e['repo'])}/{e['file']}:{e['line']} `{e['from']}` → `{e['to']}`" for e in lifted]
+    major = crosses_major(installed, target)
+    words = (f"{pkg} {installed} is held below the fix {target} by an upper bound: " + "; ".join(lifts)
+             + ". Lifting it is a person's decision" + (" (the bound's stated reason is quoted)" if said else "")
+             + (f"; {installed} → {target} crosses a major version, so the API diff decides class 3 or 4" if major
+                else "") + ".")
+    # ⛔ THE LOCKS THE LIFTED BOUND FEEDS, plus any other lock at the scanned version the applier can recompile (the
+    # ordinary class-3 group). A lock with NO recompile command (a deploy repository's `tools/
+    # requirements.lock`: its header names a constraints file in someone's scratch directory) is not what this edit
+    # moves, and the applier refuses a whole group over it: it is left out and named in the evidence.
+    fed = [(r, x) for r, x in at if any(_governs(e, [(r, x)]) for e in lifted)]
+    if not fed:
+        return None
+
+    def recompilable(r: Root, x: Dict[str, Any]) -> bool:
+        if x.get("lock_format") != "pip-compile":
+            return True
+        try:
+            header_argv(os.path.join(r.path, x["file"]))
+            return True
+        except (LibraryTooOld, OSError):
+            return False
+
+    fed += [(r, x) for r, x in at if (r, x) not in fed and recompilable(r, x)]
+    left = [f"{r.name}/{x['file']}:{x['line']} also resolves {installed} but records no command to recompile it: "
+            f"not moved by this lift" for r, x in at if (r, x) not in fed]
+    r0, x0 = fed[0]
+    resolve = {"repo": r0.label, "file": x0["file"], "lock_format": x0["lock_format"],
+               **({"compiled_from": x0["compiled_from"]} if x0.get("compiled_from") else {})}
+    locks_ = [lk for lk in out.get("locks") or [] if any((lk["repo"], lk["file"]) == (r.label, x["file"])
+                                                          for r, x in fed)]
+    copies = [c for c, (r, x) in zip(out.get("scanned_copies") or [], at) if (r, x) in fed] \
+        if len(out.get("scanned_copies") or []) == len(at) else out.get("scanned_copies")
+    return {**out, "verdict": CLASS_DECLARATION, "edits": new_edits, "resolve": resolve, "locks": locks_,
+            "scanned_copies": copies,
+            "evidence": evidence + [f"{lf}: an upper bound lifted on a person's acceptance" for lf in lifts] + left,
+            # ⛔ No `file` keys in here: DF's path check reads every `file` in a planner row as a manifest path.
+            "upper_bound": {"ack": UPPER_BOUND_ACK, "lifts": lifts, "stated_reason": said,
+                            "crosses_major": major, "words": words}}
+
+
 def classify(a: Dict[str, Any], roots: List[Root], imports_of) -> Dict[str, Any]:
     """The verdict for one aggregated package (see the module docstring for the vocabulary)."""
     eco, pkg, installed, target = a["ecosystem"], a["package"], a["installed"], a["target"]
@@ -1346,7 +1827,10 @@ def classify(a: Dict[str, Any], roots: List[Root], imports_of) -> Dict[str, Any]
     # ⭐ A DECLARATION THAT REJECTS THE SCANNED VERSION DID NOT CONSTRAIN THE RESOLVE THAT PRODUCED IT (a resolve
     # satisfies every constraint it was given). So it is another project's manifest or a stale one, and it can
     # neither block the fix nor be its lever. Measured on agent-builder: `scripts/standalone/requirements.txt`
-    # pins google-adk==2.7.0 and litellm==1.97.0, the unused top-level requirements.txt caps litellm <1.75.0.
+    # pins google-adk==2.7.0 and litellm==1.97.0, and the top-level requirements.txt caps litellm <1.75.0.
+    # ⚠️ "Not part of THIS resolve" is not "unused": that requirements.txt is installed by developers
+    # (`requirements-dev.txt:2 -r requirements.txt`, README:54). When it is where the scanned version came from,
+    # `_scanned_from_elsewhere` plans its edit as a `stale_pin` (G9).
     ignored = [(r, d) for r, d in decls
                if installed and policy.admits(eco, d["version_spec"], installed, d.get("syntax")) is False]
     decls = [x for x in decls if x not in ignored]
@@ -1367,6 +1851,9 @@ def classify(a: Dict[str, Any], roots: List[Root], imports_of) -> Dict[str, Any]
     nested_at_scanned = [x for r in roots for x in _resolutions(r, eco, pkg)
                          if installed and same_version(eco, installed, x["version"]) and x.get("nested_under")]
     if conflict and not nested_at_scanned:
+        elsewhere = _scanned_from_elsewhere(a, roots, conflict)
+        if elsewhere:
+            return elsewhere
         r, d = conflict[0]
         return _declined(a, f"{_ptr(r, d)} `{d['version_spec']}` rejects the scanned {installed}: our declared set "
                          f"and the resolve disagree (a resolver conflict, class 5)",
@@ -1432,6 +1919,12 @@ def classify(a: Dict[str, Any], roots: List[Root], imports_of) -> Dict[str, Any]
         # the one edit: an unedited declaration still blocks the resolve. Widening the bound is a source edit and a
         # re-plan, so the edit stays on the row for the person who makes it.
         stuck = [e for e in edits if e.get("needs_human") or e.get("to") is None]
+        # ⭐ C2 (Bhakta 2026-12-07): an upper bound that keeps out the fix is PROPOSED as a lift a PERSON accepts
+        # (`upper_bound`, `approve --accept-bound-lift`), never declined when every stuck edit is a bound this
+        # resolve reads. Anything else (no rewrite, a declaration this lock is not compiled from) keeps the decline.
+        lifted = _bound_lift(out, edits, stuck, blocking, roots, at, evidence) if stuck else None
+        if lifted:
+            return lifted
         if stuck:
             # ⭐ THE BRIEF. The decline is correct and must stay a decline, but "a person must change
             # that declaration" is where it used to stop — and everything a person needs next, except
@@ -1896,6 +2389,7 @@ def api_diff_pass(rows: List[Dict[str, Any]], roots: List[Root], diffs: List[Dic
         return
     # ⭐ EVERY TREE IN SCOPE (lead 2026-11-04), primary first. Each tree is indexed once and reused for every row.
     trees = sorted(roots, key=lambda r: not r.primary)
+    _names = {t.label: t.name for t in trees}                # F14: a hit's `repo` is a label; a person reads the name
     cache: Dict[str, Any] = {}
 
     def usage(root: Root):
@@ -1971,7 +2465,8 @@ def api_diff_pass(rows: List[Dict[str, Any]], roots: List[Root], diffs: List[Dic
                       + (", …" if len(named) > 3 else "")
                       + "): the upgrade needs a code change, so no lock or manifest is edited" + superseded)
         row["evidence"] = (row.get("evidence") or []) + [
-            f"{h.get('repo') or trees[0].label}/{h['file']}:{h['line']} uses `{h['symbol']}` "
+            f"{_names.get(h.get('repo') or trees[0].label, h.get('repo') or trees[0].name)}/{h['file']}:{h['line']} "
+            f"uses `{h['symbol']}` "
             f"({h['change']} in {row['target']})"
             + ("" if h.get("by") in ci.NAMED_BY else " [the name appears in the file, not in the import]")
             for h in touched]
@@ -2254,14 +2749,14 @@ def _lock_member(row: Dict[str, Any], m: Dict[str, Any], label: str, rel: str, r
     line = res[0].get("line")
     if line != m.get("line"):
         row.setdefault("evidence", []).append(
-            f"{label}/{rel}: the last scan saw it at line {m.get('line')}, this checkout at {line}")
+            f"{root.name}/{rel}: the last scan saw it at line {m.get('line')}, this checkout at {line}")
     if want and same_version("pypi", got, want):
         if not any(lk.get("repo") == label and lk.get("file") == rel for lk in row.get("locks") or []):
             out["stale"].append({**stale, "line": line,
                                  "why": f"the set says {rel} must move from {want} and this plan does not recompile it"})
         return
     if highest("pypi", [got, target]) == got:
-        row.setdefault("evidence", []).append(f"{label}/{rel}:{line} already resolves {got} at {where}")
+        row.setdefault("evidence", []).append(f"{root.name}/{rel}:{line} already resolves {got} at {where}")
         return
     out["stale"].append({**stale, "line": line,
                          "why": f"{rel} resolves {got} at {where}, not the {want or '?'} the last scan saw"})
@@ -2383,10 +2878,10 @@ def move_scope_pass(rows: List[Dict[str, Any]], roots: List[Root], scope: Dict[s
             d = found[0]
             if d.get("line") != m.get("line"):
                 row.setdefault("evidence", []).append(
-                    f"{label}/{rel}: the last scan saw it at line {m.get('line')}, this checkout at {d.get('line')}")
+                    f"{root.name}/{rel}: the last scan saw it at line {m.get('line')}, this checkout at {d.get('line')}")
             if policy.admits("pypi", d["version_spec"], str(row["target"]), d.get("syntax")) is True:
                 row.setdefault("evidence", []).append(
-                    f"{label}/{rel}:{d.get('line')} already admits {row['target']} at {(root.commit or '')[:12]}")
+                    f"{root.name}/{rel}:{d.get('line')} already admits {row['target']} at {(root.commit or '')[:12]}")
             elif (label, rel) not in mine:
                 # ⚠️ The set requires this change and the plan does not make it (e.g. a lock input already bumped
                 # while the lock is stale, which `classify` ignores as "not part of this resolve"). Never dropped
@@ -2454,6 +2949,40 @@ def _shipped_at_words(row: Dict[str, Any]) -> str:
             + ".")
 
 
+def _unshipped_requirements_edit(row: Dict[str, Any], paths: Dict[str, str]) -> Optional[Dict[str, Any]]:
+    """⛔ F9: a class-3 edit whose EVERY file is a requirements file nothing installs (`lock_shipped` `not_used`: no
+    Dockerfile reads it and no install line names it, or its header says it is generated) is declined
+    `lock_not_shipped`, never planned. P3 planned one service's `requirements.txt` `Authlib==1.7.2 → ==1.9.1`
+    and the system approved it; the file is "Generated from the running image" for GitHub's dependency graph, so
+    the edit changes nothing that ships and the next regeneration overwrites it (the AI review refused the plan).
+    None = the row stands."""
+    edits = row.get("edits") or []
+    res = row.get("resolve") or {}
+    if not edits or res.get("lock_format") != "requirements":
+        return None
+    verdicts = []
+    for e in edits:
+        tree = paths.get(e.get("repo"))
+        if not tree or not _lockprov.is_lock_file(e.get("file") or ""):
+            return None
+        lp = _lockprov.lock_shipped(tree, e["file"])
+        if lp["state"] != _lockprov.NOT_USED:
+            return None
+        verdicts.append((e, lp))
+    words = []
+    for e, lp in verdicts:
+        where = f"{e['repo']}/{e['file']}"
+        words.append(f"{where} is generated from the image, not an input of any build ({lp['generated']}): editing "
+                     f"it changes nothing that ships and the next regeneration overwrites it. It closes when the image "
+                     f"is rebuilt and the file regenerated" if lp.get("generated")
+                     else f"nothing installs {where} ({lp['why']}): editing it changes nothing that ships")
+    out = _declined(row, "; ".join(dict.fromkeys(words)),
+                    [f"{e['repo']}/{x}" for e, lp in verdicts for x in lp["evidence"]], "lock_not_shipped")
+    out["edits"] = []                      # nothing is edited: as `classify`'s own declines
+    out.pop("stale_pin", None)
+    return out
+
+
 def lock_provenance_pass(rows: List[Dict[str, Any]], roots: List[Root]) -> None:
     """D-06 rule R1 (decision 2; spec § 2.1 A1, § 11.1 pick 6): decline a LOCK-ONLY row whose lock the image never
     reads, `lock_not_shipped`. The PR would merge and the shipped version would not move.
@@ -2463,6 +2992,11 @@ def lock_provenance_pass(rows: List[Dict[str, Any]], roots: List[Root]) -> None:
     (`lock_provenance.lock_shipped`); anything unclear keeps the plan and records the verdict (`lock_provenance`)."""
     paths = {r.label: r.path for r in roots}
     for i, row in enumerate(rows):
+        if row.get("verdict") == CLASS_DECLARATION:
+            declined = _unshipped_requirements_edit(row, paths)
+            if declined:
+                rows[i] = declined
+            continue
         if row.get("verdict") != CLASS_LOCK:
             continue
         res = row.get("resolve") or {}
@@ -2486,6 +3020,224 @@ def assumptions_pass(rows: List[Dict[str, Any]]) -> None:
             row["assumptions"] = _assumptions.plan_assumptions(row)
 
 
+def other_repository_rows(rows: List[Dict[str, Any]], roots: List[Root], scope: Dict[str, Dict[str, Any]],
+                          member_repos: Optional[Dict[str, set]]) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """(the rows this run reports, the count of the ones left out). ⛔ G9: `--alert <entry>` loads EVERY member of the
+    entry, so a one-repo run of the litellm entry (406 members over 15 repositories) declined seven versions other
+    repositories ship (`lock_drift` "no lock in scope resolves litellm at the scanned 1.40.2") and buried its own row.
+
+    A row is left out only when ALL hold: it is not planned here (declined or not declared here: a class 2/3/4 row
+    is this scope's to fix, and the base image's lock fixes every service's image); every alert it carries is bound
+    to at least one repository (`member_repos`); and none of those is a repository in the scope. An alert bound to
+    nothing keeps its row (unknown is not "other"). No binding or no scope key: every row stays, as before."""
+    if not member_repos:
+        return rows, None
+    keys = {k.lower() for k, _ in _tree_keys(roots, scope).values() if k}
+    if not keys:
+        return rows, None
+    kept: List[Dict[str, Any]] = []
+    by_repo: Dict[str, int] = {}
+    left = members = 0
+    labels = {r.label for r in roots}
+    for row in rows:
+        aids = row.get("alert_ids") or []
+        bound = [member_repos.get(a) for a in aids]
+        here = _set_here(row, labels, {r.label: r.name for r in roots})
+        if here and aids and all(bound) and not any(b & keys for b in bound):
+            # ⭐ C1 (Bhakta 2026-12-07): the members are other repositories' images, but the version they ship is SET
+            # in this scope (the base image's lock every service builds FROM). Planning from here takes them, even
+            # when the row is declined: its reason is about a file here, not "plan each with --repo".
+            row["evidence"] = list(row.get("evidence") or []) + [
+                f"the shipped version is set here: {here} resolves the scanned {row.get('installed')}, and its "
+                f"{len(aids)} member(s) are bound to {len(set().union(*bound))} other repository(ies) that build on it"]
+            kept.append(row)
+            continue
+        if row.get("verdict") in (DECLINED, NOT_DECLARED_HERE) and aids and all(bound) \
+                and not any(b & keys for b in bound):
+            left += 1
+            members += len(aids)
+            for b in bound:
+                for k in sorted(b)[:1]:
+                    by_repo[k] = by_repo.get(k, 0) + 1
+            continue
+        kept.append(row)
+    if not left:
+        return rows, None
+    return kept, {"rows": left, "members": members, "by_repository": dict(sorted(by_repo.items())),
+                  "why": f"{members} member(s) over {left} version(s) are bound only to repositories outside this "
+                         f"run's scope and nothing here fixes them: plan each with --repo <that repository>"}
+
+
+def _set_here(row: Dict[str, Any], labels: set, names: Dict[str, str]) -> Optional[str]:
+    """`repo/file` of the lock in this scope that resolves the row's scanned version (`classify`'s `resolve`), or
+    None. ⭐ C1: the planner's own answer to "where is the shipped version set" for an image member."""
+    res = row.get("resolve") or {}
+    if res.get("repo") in labels and res.get("file"):
+        return f"{names.get(res['repo'], res['repo'])}/{res['file']}"
+    return None
+
+
+def _ships_here(resp: Optional[Dict[str, Any]], keys: Dict[str, Tuple[Optional[str], str]]) -> Optional[str]:
+    """`repo/file:line` of the Atlas's `ships` pin (the lock line that SETS the shipped version) when it is in a tree
+    of this scope, from a CURRENT stored answer (`alert fix-scope`); else None. ⭐ C1: the Atlas's own answer, never
+    a second source."""
+    if not isinstance(resp, dict) or (resp.get("fact_age") or "none") != "current":
+        return None
+    for pin in ((resp.get("pins") or {}).get("pins") or []) if isinstance(resp.get("pins"), dict) else []:
+        if isinstance(pin, dict) and pin.get("role") == "ships" and _member_root(pin, keys):
+            name = str(pin.get("repository") or pin.get("tree") or "?").rsplit("/", 1)[-1]
+            return f"{name}/{pin.get('file')}" + (f":{pin['line']}" if pin.get("line") else "")
+    return None
+
+
+def _atlas_reader(move_together: Any):
+    """alert id → its stored `fix-scope` answer (or None), from the same source `move_scope_pass` reads: the
+    `--fix-scope-file` responses, the CLI (capped at MAX_UNION_READS reads; an error is no answer), or nothing."""
+    if move_together in (None, MOVE_OFF):
+        return None
+    if isinstance(move_together, dict):
+        return lambda aid: move_together.get(aid)
+    reads = {"n": 0}
+
+    def read(aid: str) -> Optional[Dict[str, Any]]:
+        if reads["n"] >= MAX_UNION_READS:
+            return None
+        reads["n"] += 1
+        try:
+            return read_move_together(aid)
+        except RuntimeError:
+            return None
+    return read
+
+
+def placed_elsewhere(findings: List[Dict[str, Any]], roots: List[Root], scope: Dict[str, Dict[str, Any]],
+                     places: Optional[Dict[str, str]], atlas=None
+                     ) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """(the findings an edit in this scope can clear, the count of the rest). ⛔ F1: a group must hold only findings
+    its edit clears. agent-builder's stale-pin group listed `litellm 1.74.8→1.100.4`: those members were scanned in
+    another service's uv.lock (`repo:…/detection-service`), and agent-builder's requirements
+    range happens to admit 1.74.8, so the plan claimed findings its edit can never clear.
+
+    A finding whose place is a `repo:` key is a file IN THAT REPOSITORY: only an edit there changes it. So a finding
+    placed in a repository outside the scope is left out BEFORE aggregation (its version, target and candidates are
+    then this scope's alone) and counted. An image place, or no place, is kept: the base image's lock fixes every
+    service's image. Conservative: every root must have a repository key, or nothing is left out (an unkeyed root
+    could be the place).
+
+    ⭐ C1 (Bhakta 2026-12-07): `atlas` (alert id → its stored `fix-scope` answer, or None) — a finding placed in
+    another repository whose Atlas answer says the shipped version is SET in a tree of this scope (a `ships` pin in
+    the base image's lock) is this scope's after all and is kept, with `set_here` naming the pin. One read per place."""
+    if not places:
+        return findings, None
+    tk = _tree_keys(roots, scope)
+    keys = [k for k, _ in tk.values()]
+    if not keys or not all(keys):
+        return findings, None
+    mine = {k.lower() for k in keys}
+    kept: List[Dict[str, Any]] = []
+    left: List[Dict[str, Any]] = []
+    per_place: Dict[str, Optional[str]] = {}
+    for f in findings:
+        place = str(places.get(f.get("alert_id") or "") or "").lower()
+        if place.startswith("repo:") and place not in mine:
+            if atlas is not None and f.get("alert_id"):
+                if place not in per_place:
+                    per_place[place] = _ships_here(atlas(f["alert_id"]), tk)
+                if per_place[place]:
+                    kept.append({**f, "set_here": per_place[place]})
+                    continue
+            left.append(f)
+        else:
+            kept.append(f)
+    if not left:
+        return kept, None
+    here = {(_eco(f.get("ecosystem")), str(f.get("installed") or "")) + (str(f.get("package") or ""),) for f in kept}
+    versions = {(_eco(f.get("ecosystem")), str(f.get("installed") or "")) + (str(f.get("package") or ""),)
+                for f in left} - here
+    by_repo: Dict[str, int] = {}
+    for f in left:
+        k = places[f["alert_id"]].lower()
+        by_repo[k] = by_repo.get(k, 0) + 1
+    return kept, {"rows": len(versions), "members": len(left), "by_repository": dict(sorted(by_repo.items()))}
+
+
+def _git_out(path: str, *args: str) -> Optional[str]:
+    try:
+        p = subprocess.run(["git", "-C", path, *args], capture_output=True, text=True)
+    except OSError:
+        return None
+    if p.returncode != 0:
+        return None
+    return (p.stdout or "").strip() or None
+
+
+def lock_gone_pass(rows: List[Dict[str, Any]], roots: List[Root], scope: Dict[str, Dict[str, Any]],
+                   places: Optional[Dict[str, str]], reported_in: Optional[Dict[str, str]]) -> None:
+    """⭐ F12: ONE decline (`lock_drift`) and words that say what happened when the lock that reported a finding is
+    GONE on the planned branch. P3 read "this scope did not build the scanned artifact" (pointing at another
+    repository) for authlib 1.6.3, whose members were scanned in agent-builder's uv.lock, deleted on main by #326.
+
+    A `lock_drift` row is reworded only when EVERY alert it carries is placed in a repository of this scope and was
+    reported from a file (`declared_in`) that does not exist in that root: then it says which lock, on which branch
+    and commit, and the commit that deleted it. Anything less certain keeps the old words."""
+    if not places or not reported_in:
+        return
+    keys = _tree_keys(roots, scope)
+    by_key = {k.lower(): (r, prefix) for r in roots for k, prefix in [keys.get(r.label, (None, ""))] if k}
+    for i, row in enumerate(rows):
+        if row.get("decline") != "lock_drift":
+            continue
+        gone: List[Tuple[Root, str]] = []
+        for aid in row.get("alert_ids") or []:
+            hit = by_key.get(str(places.get(aid) or "").lower())
+            f = reported_in.get(aid)
+            if not hit or not f or not _lockprov.is_lock_file(f):
+                gone = []
+                break
+            r, prefix = hit
+            rel = f[len(prefix) + 1:] if prefix and f.startswith(prefix + "/") else (None if prefix else f)
+            if rel is None or os.path.exists(os.path.join(r.path, rel)):
+                gone = []
+                break
+            if (r, rel) not in gone:
+                gone.append((r, rel))
+        if not gone:
+            continue
+        parts = []
+        for r, rel in gone:
+            sc = scope.get(r.label) or {}
+            checkout, ref = sc.get("path") or r.path, sc.get("ref")
+            branch = ref or _git_out(checkout, "rev-parse", "--abbrev-ref", "HEAD")
+            if not branch or branch == "HEAD":         # detached: the branch that points at it, if any
+                at = (_git_out(checkout, "for-each-ref", "--points-at", "HEAD", "--format=%(refname:short)",
+                               "refs/heads", "refs/remotes") or "").split()
+                branch = at[0] if at else "the checked-out commit"
+            head = (r.commit or _git_out(checkout, "rev-parse", "HEAD") or "")[:12]
+            deleted = _git_out(checkout, "log", "-1", "--format=%h %s", "--diff-filter=D",
+                               *([ref] if ref else []), "--", rel)
+            parts.append(f"the lock that reported it, {r.name}/{rel}, is gone on {branch}"
+                         + (f" ({head})" if head else "")
+                         + (f": deleted by {deleted[:100]}" if deleted else ""))
+        why = (f"{'; '.join(parts)}. Nothing in this scope resolves {row['package']} {row['installed']} any more, so "
+               f"there is no file to edit: the finding closes when the repository is scanned again")
+        rows[i] = {**row, "why": why, "evidence": list(row.get("evidence") or [])
+                   + [f"{r.name}/{rel}: not in the tree" for r, rel in gone]}
+
+
+def _merge_others(a: Optional[Dict[str, Any]], b: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not a and not b:
+        return None
+    by: Dict[str, int] = {}
+    for x in (a, b):
+        for k, n in ((x or {}).get("by_repository") or {}).items():
+            by[k] = by.get(k, 0) + n
+    rows = sum(int((x or {}).get("rows") or 0) for x in (a, b))
+    members = sum(int((x or {}).get("members") or 0) for x in (a, b))
+    return {"rows": rows, "members": members, "by_repository": dict(sorted(by.items())),
+            "why": f"{members} member(s) over {rows} version(s) are bound only to repositories outside this run's "
+                   f"scope and nothing here fixes them: plan each with --repo <that repository>"}
+
+
 def group(rows: List[Dict[str, Any]], primary: str, paths: Dict[str, str]) -> List[Dict[str, Any]]:
     """FD § "One PR per resolve": class-2 and class-3 groups keyed by (class, the lock that resolves the scanned
     version, dev-only); a declined, not-declared or class-4 row is its own entry, with its reason. ⚠️ Dev-only npm
@@ -2502,7 +3254,8 @@ def group(rows: List[Dict[str, Any]], primary: str, paths: Dict[str, str]) -> Li
         if v in (CLASS_LOCK, CLASS_DECLARATION):
             key = (v, row["resolve"]["repo"], row["resolve"]["file"], bool(row.get("dev_only")))
         else:
-            key = (v, row.get("decline") or "", row["package"], False)
+            # ⭐ G9: a stale pin is its own group, keyed by the pin it names, never folded into another row's reason.
+            key = (v, row.get("decline") or "", row["package"], False) + ((row["pin"],) if row.get("pin") else ())
         g = groups.setdefault(key, {"class": v, "resolve": row.get("resolve")
                                     if v in (CLASS_LOCK, CLASS_DECLARATION, CLASS_CODE) else None,
                                     "dev_only": key[3], "packages": [], "edits": [], "commands": [],
@@ -2513,6 +3266,11 @@ def group(rows: List[Dict[str, Any]], primary: str, paths: Dict[str, str]) -> Li
                                                        "parents_admit", "override_forced", "assumptions")
                                      if row.get(k) not in
                               (None, False, [])})
+        if v in (DECLINED, NOT_DECLARED_HERE):
+            # ⭐ G9: each version keeps its OWN reason. One group per (decline, package) showed only the last row's
+            # `why`, so agent-builder's stale pins read as a 1.97 resolver conflict.
+            g["packages"][-1].update({"why": row.get("why"), **({"decline": row["decline"]}
+                                                                if row.get("decline") else {})})
         g["edits"] += [e for e in row.get("edits") or [] if e not in g["edits"]]
         g["evidence"] += (row.get("evidence") or []) + (row.get("ignored_declarations") or [])
         members.setdefault(key, []).append(row)
@@ -2555,8 +3313,34 @@ def finding_from_alert(alert: Dict[str, Any], alert_id: Optional[str] = None) ->
                                      f"or repository for it, so no lock or manifest can be named")
         raise NotAPackageFinding(f"alert {aid} is not a package finding (finding_key {key!r}): the planner "
                                  f"decides package versions only")
-    return {"ecosystem": seg[1].strip().lower(), "package": seg[2].strip(), "installed": seg[3].strip() or None,
+    eco, installed = seg[1].strip().lower(), seg[3].strip() or None
+    return {"ecosystem": eco, "package": seg[2].strip(), "installed": scanned_version(alert, eco, installed),
             "fixed": alert.get("remediation_target_version") or None, "alert_id": aid}
+
+
+def reported_file(alert: Dict[str, Any]) -> Optional[str]:
+    """The file the scanner read the finding from (`declared_in` on the alert's result row: `uv.lock`), or None."""
+    rows = [x for x in alert.get("rule_run_results") or [] if isinstance(x, dict)]
+    for x in sorted(rows, key=lambda x: not x.get("is_item_row")):
+        f = str(x.get("declared_in") or "").strip()
+        if f:
+            return f
+    return None
+
+
+def scanned_version(alert: Dict[str, Any], eco: str, keyed: Optional[str]) -> Optional[str]:
+    """The installed version AS THE SCANNER WROTE IT (F6). The finding key carries a normalised one (protobuf
+    `6.32` for the scanned `6.32.0`, entry 122cf7b9), and the plan row, the PR text and gate 1 then named a version
+    no file holds. The alert's own result row keeps `installed_version` verbatim: it wins when it is the SAME
+    version as the key's (never another one)."""
+    if not keyed:
+        return keyed
+    rows = [x for x in alert.get("rule_run_results") or [] if isinstance(x, dict)]
+    for x in sorted(rows, key=lambda x: not x.get("is_item_row")):
+        v = str(x.get("installed_version") or "").strip()
+        if v and v != keyed and same_version(_eco(eco), v, keyed):
+            return v
+    return keyed
 
 
 #: The statuses the reachability queue counts as open (DF `reachability_service._OPEN`): an entry's closed members
@@ -2582,9 +3366,20 @@ def place_of_alert(alert: Dict[str, Any]) -> Optional[str]:
     return (place.lower() if place.startswith("repo:") else place) or None
 
 
+def repositories_of_alert(alert: Dict[str, Any]) -> set:
+    """The `repo:` keys the platform binds an alert to: its own `repositories` (an image finding names the repository
+    that built the image) and the `repo:` place its finding names. Empty when neither is recorded."""
+    from reachability_pass import repo_key_of            # ⭐ the scan pack's one remote → key normaliser
+    out = {k.lower() for k in (repo_key_of(str(x)) for x in alert.get("repositories") or [] if x) if k}
+    place = repository_of_alert(alert)
+    return out | ({place} if place else set())
+
+
 def findings_for_alert(alert: Dict[str, Any], alert_id: str, members_of,
                        not_planned: Optional[List[Dict[str, Any]]] = None,
-                       places: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
+                       places: Optional[Dict[str, str]] = None,
+                       member_repos: Optional[Dict[str, set]] = None,
+                       reported_in: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
     """The findings one alert stands for. ⭐ AN ENTRY IS ITS MEMBERS: an Inbox entry (`entry:<id>:upgrade.package.v1|
     pkg:pypi/pyjwt`) carries the package but no installed version, which lives on each member
     (`finding:finding_key=…|pypi|pyjwt|2.14|…`). So an entry is planned as its open members, and every other alert
@@ -2597,12 +3392,18 @@ def findings_for_alert(alert: Dict[str, Any], alert_id: str, members_of,
     An alert asked for directly (not an entry) is still refused: the caller named it.
 
     `places` (out): alert id → the `repo:` key its finding names, for every finding that names one. Kept beside the
-    findings, not in them: `--findings-out` is the `propose --findings` shape and does not change."""
+    findings, not in them: `--findings-out` is the `propose --findings` shape and does not change.
+
+    `member_repos` (out): alert id → the repositories the platform binds it to (`repositories_of_alert`), for every
+    MEMBER of an entry that names one. `plan` uses it to leave out rows that are only other repositories' (G9)."""
     def note(rec: Dict[str, Any], aid: Optional[str]) -> None:
         # A `repo:` key, or the image the finding was scanned on: alerts on one place share one stored answer.
         place = repository_of_alert(rec) or place_of_alert(rec)
         if places is not None and aid and place:
             places[aid] = place
+        f = reported_file(rec)
+        if reported_in is not None and aid and f:
+            reported_in[aid] = f
 
     if (alert.get("finding_key") or "").startswith("entry:"):
         members = [m for m in members_of(alert_id) if str(m.get("status") or "").lower() in _OPEN]
@@ -2614,6 +3415,9 @@ def findings_for_alert(alert: Dict[str, Any], alert_id: str, members_of,
             try:
                 findings.append(finding_from_alert(m))
                 note(m, m.get("id"))
+                bound = repositories_of_alert(m)
+                if member_repos is not None and m.get("id") and bound:
+                    member_repos[m["id"]] = bound
             except NotAPackageFinding as exc:
                 skipped.append({"alert_id": m.get("id"), "entry_alert_id": alert_id, "why": str(exc)})
         if not findings:
@@ -2656,7 +3460,9 @@ def plan(repo: str, with_roots: List[str], findings: List[Dict[str, Any]],
          target_line_mode: str = TARGET_LINE_OFF,
          advisories: Optional[List[Dict[str, Any]]] = None,
          runtime_floor_mode: str = RUNTIME_FLOOR_OFF,
-         package_metadata: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+         package_metadata: Optional[List[Dict[str, Any]]] = None,
+         member_repos: Optional[Dict[str, set]] = None,
+         reported_in: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """`repo` and each of `with_roots` is a directory, or `PATH@REF` to read PATH's tree at that commit instead of
     the working tree. The label (and so every evidence `file:line`) comes from PATH either way.
 
@@ -2676,10 +3482,16 @@ def plan(repo: str, with_roots: List[str], findings: List[Dict[str, Any]],
 
     `runtime_floor_mode`: `off` (the function's default: no network) or `on` (the script's default: read each
     target's runtime range from its package index, `runtime_floor_pass`). `package_metadata`: records that answer
-    instead of the index (`--package-metadata-file`)."""
+    instead of the index (`--package-metadata-file`).
+
+    `member_repos`: alert id → the repositories the platform binds it to (`findings_for_alert`). Given, a row that
+    is NOT planned here and whose every alert is bound only to repositories outside the scope is left out and
+    counted in `other_repositories` (G9): a one-repo run of a 400-member entry no longer declines every other
+    repository's versions. A row this scope plans (the base image's lock fixing every service's image) stays whole."""
     with tempfile.TemporaryDirectory(prefix="remediation-plan-") as tmp:
         return _plan(repo, with_roots, findings, tmp, diffs, api_diff_mode, api_diff_views, move_together, places,
-                     lock_check, target_line_mode, advisories, runtime_floor_mode, package_metadata)
+                     lock_check, target_line_mode, advisories, runtime_floor_mode, package_metadata, member_repos,
+                     reported_in)
 
 
 def _plan(repo_arg: str, with_roots: List[str], findings: List[Dict[str, Any]], tmp: str,
@@ -2691,7 +3503,9 @@ def _plan(repo_arg: str, with_roots: List[str], findings: List[Dict[str, Any]], 
           target_line_mode: str = TARGET_LINE_OFF,
           advisories: Optional[List[Dict[str, Any]]] = None,
           runtime_floor_mode: str = RUNTIME_FLOOR_OFF,
-          package_metadata: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+          package_metadata: Optional[List[Dict[str, Any]]] = None,
+          member_repos: Optional[Dict[str, set]] = None,
+          reported_in: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     repo = os.path.abspath(split_ref(repo_arg)[0])
     # ⚠️ scope[].path stays the CHECKOUT, never the temp tree: `remediation_proposal.scope_keys` resolves the
     # repository key and prefix from it, and the temp tree is gone when plan() returns. `ref` says the facts came
@@ -2702,12 +3516,14 @@ def _plan(repo_arg: str, with_roots: List[str], findings: List[Dict[str, Any]], 
         path, ref = split_ref(arg)
         path = os.path.abspath(path)
         label = os.path.basename(repo) if primary else _label(path, repo)
+        name = tree_name(path, label)          # ⭐ F14: from the CHECKOUT (a materialized tree has no remote)
         if ref is None:
-            r = Root(path, label, primary)
+            r = Root(path, label, primary, name=name)
         else:
             tree, sha = materialize(path, ref, tmp)
-            r = Root(tree, label, primary, commit=sha)
-        scope[label] = {"repo": label, "path": path, "commit": r.commit, **({"ref": ref} if ref else {})}
+            r = Root(tree, label, primary, commit=sha, name=name)
+        scope[label] = {"repo": label, "repository": name, "path": path, "commit": r.commit,
+                        **({"ref": ref} if ref else {})}
         return r
 
     roots = [root(repo_arg, True)] + [root(p, False) for p in with_roots]
@@ -2720,13 +3536,23 @@ def _plan(repo_arg: str, with_roots: List[str], findings: List[Dict[str, Any]], 
                               repository=root.label, commit=root.commit or "unknown",
                               binding={"state": "measured", "alert_commit": root.commit or "unknown"})
 
-    aggs = _aggregate(findings)
+    # ⭐ F1, BEFORE aggregation: a finding placed in another repository's file is never this scope's to clear.
+    mine, placed = placed_elsewhere(findings, roots, scope, places, _atlas_reader(move_together))
+    aggs = _aggregate(mine)
     # ⭐ BEFORE classify: a declaration is judged against the target, so the target must already be the line's.
     target_line_pass(aggs, target_line_mode, advisories)
     rows = [classify(a, roots, imports_of) for a in aggs]
+    # ⭐ G9, right after classify: before any pass spends a CLI or network call on another repository's row.
+    rows, others = other_repository_rows(rows, roots, scope, member_repos)
+    lock_gone_pass(rows, roots, scope, places, reported_in)
+    others = _merge_others(others, placed)
     for r in rows:
         if r.get("target_line"):
             r["evidence"] = (r.get("evidence") or []) + [r["target_line"]["claim"]]
+        for where in r.get("set_here") or []:
+            r["evidence"] = (r.get("evidence") or []) + [
+                f"the Atlas says the shipped version is set at {where}, in this scope: members placed in other "
+                f"repositories are planned here"]
     # ⭐ BEFORE everything that can resolve (lock check, gate 1): a floor the project cannot meet is class 5 now.
     runtime_floor_pass(rows, roots, runtime_floor_mode, package_metadata,
                        diffs=list(diffs or []) + [v["document"] for v in api_diff_views or [] if v.get("document")])
@@ -2771,7 +3597,7 @@ def _plan(repo_arg: str, with_roots: List[str], findings: List[Dict[str, Any]], 
     return {"engine": ENGINE_VERSION, "repo": roots[0].label, "api_diffs_used": api_diffs_used,
             "scope": [scope[r.label] for r in roots],
             "findings": len(findings), "packages": len(rows), "counts": counts, "groups": groups, "rows": rows,
-            "api_diffs_wanted": api_diffs_wanted}
+            "api_diffs_wanted": api_diffs_wanted, **({"other_repositories": others} if others else {})}
 
 
 def main() -> int:
@@ -2879,10 +3705,13 @@ def main() -> int:
             return 2
     not_planned: List[Dict[str, Any]] = []
     places: Dict[str, str] = {}
+    member_repos: Dict[str, set] = {}
+    reported_in: Dict[str, str] = {}
     if a.alerts:
         try:
             findings = [f for aid in a.alerts
-                        for f in findings_for_alert(read_alert(aid), aid, read_members, not_planned, places)]
+                        for f in findings_for_alert(read_alert(aid), aid, read_members, not_planned, places,
+                                                    member_repos, reported_in)]
         except NotAPackageFinding as exc:
             log(f"ERROR: {exc}")
             return 2
@@ -2913,7 +3742,8 @@ def main() -> int:
     try:
         out = plan(a.repo, a.with_roots, findings, diffs, api_diff_mode, views, move_together, places,
                    lock_check=a.lock_check == "on", target_line_mode=a.target_line, advisories=advisories,
-                   runtime_floor_mode=a.runtime_floor, package_metadata=package_metadata)
+                   runtime_floor_mode=a.runtime_floor, package_metadata=package_metadata,
+                   member_repos=member_repos, reported_in=reported_in)
         if a.api_diffs_out:
             # ⚠️ The documents are stripped from the plan either way — they are an INPUT the applier
             # needs, not part of the plan a person approves, and leaving a 32 KB payload per pair in
@@ -2938,6 +3768,8 @@ def main() -> int:
     log(f"{out['repo']}: {out['findings']} finding(s) over {out['packages']} package(s) → {out['counts']}")
     for s in not_planned:
         log(f"not planned: member {s['alert_id']} of entry {s['entry_alert_id']}: {s['why']}")
+    if out.get("other_repositories"):
+        log(f"other repositories: {out['other_repositories']['why']} ({out['other_repositories']['by_repository']})")
     if a.as_json:
         print(json.dumps(out, indent=2))
         return 0
@@ -2963,6 +3795,8 @@ def main() -> int:
             print(f"    run  {c}")
     for s in not_planned:
         print(f"[not planned] member {s['alert_id']}: {s['why']}")
+    if out.get("other_repositories"):
+        print(f"[other repositories] {out['other_repositories']['why']}")
     print(f"\n{out['counts']}")
     return 0
 

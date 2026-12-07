@@ -90,6 +90,7 @@ import argparse
 import difflib
 import filecmp
 import glob
+import hashlib
 import json
 import os
 import re
@@ -100,6 +101,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -723,6 +725,116 @@ def resolve_gates_45(choice: str, *, opens_pr: bool, probe: bool) -> Tuple[bool,
     if opens_pr:
         return True, ""
     return False, (GATES_45_WHY_NO_PR if probe else GATES_45_WHY_NOT_REQUESTED)
+#: ⭐ F13: the earlier report of THIS plan in the same `--work` (`probe-report.json`), set by `run_commit` for one
+#: `run_group` and cleared after. `{"report": <group report>, "commit": <sha or None>, "top": <git dir>,
+#: "repo": <target>, "base_sha": <sha>}`. P2 (fast-uri) paid ~25 min for gates 4-5 at `--commit`, then the same again
+#: at `--commit --push-pr` on the identical tree. With this set, `run_group` reuses the recorded results when
+#: `gates_45_fingerprint` matches and every recorded step passed (`reusable_gates_45`), and runs them otherwise.
+GATES_45_PRIOR: Optional[Dict[str, Any]] = None
+#: The statuses a reused run may carry. ⛔ `passed`, and the two ANSWERS that need no execution (`not_detected`,
+#: `unsupported`: the tree declares no such step, which the fingerprint's commands pin). Never `failed`, `error`,
+#: `not_run` or `pre_existing`: a result we did not get is not carried over as one we did.
+_REUSABLE_RUN = ("passed", "not_detected", "unsupported")
+
+
+def _entry_digest(root: str, rel: str) -> List[str]:
+    """One changed path as the gates saw it: a link's target, a file's sha256 and exec bit, or its absence."""
+    full = os.path.join(root, rel)
+    if os.path.islink(full):
+        return ["link", os.readlink(full)]
+    if not os.path.isfile(full):
+        return ["absent"]
+    h = hashlib.sha256()
+    with open(full, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return ["file", h.hexdigest(), "x" if os.access(full, os.X_OK) else "-"]
+
+
+def gates_45_fingerprint(plan: Dict[str, Any], work: Dict[str, Any], copies: Dict[str, str],
+                         changes: Dict[str, List[str]], artifacts: Dict[str, List[str]],
+                         targets: Dict[str, str], cov: Optional[Tuple[str, str]]) -> Optional[str]:
+    """F13: what gates 4-5 judged, as one sha256: the plan (its id and rows), each tree's BASE COMMIT, every changed
+    path's bytes, the commands the ladder discovers on the applied copy, the artifact locks, the targets and the
+    gate-5 switch. Equal fingerprints = the same tree under the same commands.
+
+    None (never reusable) when a tree was copied from a working tree rather than a recorded commit (its unchanged
+    files are not pinned by any sha), or when coverage rides on gate 5 (its artefact is per run)."""
+    if cov:
+        return None
+    scope = {s.get("repo"): s for s in plan.get("scope") or []}
+    trees = []
+    for repo in sorted(copies):
+        s = scope.get(repo) or {}
+        if not (s.get("ref") and s.get("commit")):
+            return None
+        found = test_ladder.discover(copies[repo])
+        commands = [{"ecosystem": e.get("ecosystem"),
+                     **{w: {"status": (e.get(w) or {}).get("status"), "cmd": (e.get(w) or {}).get("cmd")}
+                        for w in ("install", "test")}} for e in found.get("ecosystems") or []]
+        trees.append({"repo": repo, "commit": s["commit"], "ladder": found.get("ladder"), "commands": commands,
+                      "changed": [[rel, *_entry_digest(copies[repo], rel)] for rel in changes.get(repo) or []]})
+    doc = {"v": 1, "plan": plan.get("id"), "rows": work.get("rows"), "class": work.get("class"), "trees": trees,
+           "artifacts": artifacts or {}, "targets": targets or {}, "gate_5_off": GATE_5_OFF_WHY}
+    return hashlib.sha256(json.dumps(doc, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def reusable_gates_45(prior: Optional[Dict[str, Any]], fingerprint: Optional[str]
+                      ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """F13: the earlier run's (gate 4, gate 5) when they may stand for this run, else None (run them).
+
+    ⛔ FAIL CLOSED. Only an equal, non-empty fingerprint, and only when both summaries say `passed` and every step
+    is `passed` (or an answer that ran nothing, `_REUSABLE_RUN`). A failed, errored, skipped or unreadable result is
+    never carried over: the gates run again and say what they say now."""
+    if not fingerprint or not isinstance(prior, dict) or prior.get("gates_45_fingerprint") != fingerprint:
+        return None
+    out = []
+    for key in ("gate_4_build", "gate_5_tests"):
+        g = prior.get(key)
+        if not isinstance(g, dict) or g.get("status") != "passed" or not isinstance(g.get("runs"), list):
+            return None
+        if any(not isinstance(r, dict) or r.get("status") not in _REUSABLE_RUN for r in g["runs"]):
+            return None
+        out.append(json.loads(json.dumps(g)))
+    return out[0], out[1]
+
+
+def _commit_holds(top: str, commit: str, base_sha: str, root: str, changed: List[str]) -> bool:
+    """Does `commit` (in `top`) hold exactly this tree: parent `base_sha`, `changed` and nothing else, each with
+    the bytes in `root`? Lets the reused words name the commit the gates ran at, never a guess."""
+    if git(top, "rev-parse", f"{commit}^")[1] != base_sha:
+        return False
+    rc, names, _ = git(top, "diff", "--name-only", "--no-renames", base_sha, commit)
+    if rc != 0 or sorted(n for n in names.splitlines() if n) != sorted(changed):
+        return False
+    for rel in changed:
+        full = os.path.join(root, rel)
+        rc, blob, _ = git(top, "rev-parse", "--verify", "--quiet", f"{commit}:{rel}")
+        if not os.path.lexists(full):
+            if rc == 0:
+                return False
+            continue
+        if os.path.islink(full):
+            want = git(top, "hash-object", "--stdin", stdin=os.readlink(full))[1]
+        else:
+            want = git(top, "hash-object", "--no-filters", "--", full)[1]
+        if rc != 0 or blob != want:
+            return False
+    return True
+
+
+def _reused_words(prior: Dict[str, Any], root: Optional[str], changed: List[str]) -> Tuple[str, Optional[str]]:
+    """(the words for the PR and the report, the commit they name or None)."""
+    report = prior.get("report") or {}
+    when = report.get("gates_45_ran_at") or (report.get("gates_45_reused") or {}).get("ran_at") or "earlier"
+    commit = prior.get("commit")
+    if commit and root and prior.get("top") and prior.get("base_sha") \
+            and _commit_holds(prior["top"], commit, prior["base_sha"], root, changed):
+        return f"ran at commit {commit[:12]}; tree unchanged, not re-run", commit
+    return (f"ran {when} by an earlier run of this plan on the identical tree (same base, files and commands); "
+            f"not re-run"), None
+
+
 #: `auto` runs the codemods on a class-4 group under `--apply`; `off` keeps today's behaviour (the
 #: group returns `class_4_skipped` and a person does the work). ⚠️ Default `auto`, unlike GATES_45:
 #: the codemods EXECUTE NOTHING of the customer's — libcst and tree-sitter parse bytes — so there is
@@ -1039,9 +1151,127 @@ def attach_assumptions(report: Dict[str, Any]) -> Dict[str, Any]:
     return report
 
 
+_VERSIONS_MARK = "TORANA_VERSIONS "
+_VERSIONS_PY = ("import sys, json, importlib.metadata as m\n"
+                "out = {}\n"
+                "for p in sys.argv[1:]:\n"
+                "    try:\n"
+                "        out[p] = m.version(p)\n"
+                "    except m.PackageNotFoundError:\n"
+                "        out[p] = None\n"
+                "print('" + _VERSIONS_MARK + "' + json.dumps(out))\n")
+
+
+def installed_versions(python: Sequence[str], root: str, packages: Sequence[str]) -> Optional[Dict[str, Optional[str]]]:
+    """package → the version the gate's environment holds (None = not installed), or None when it cannot be asked."""
+    r = _gate_cmd(list(python) + ["-c", _VERSIONS_PY, *packages], root, GATE_INSTALL_TIMEOUT_S, "pypi")
+    if r.get("timed_out") or r["rc"] != 0:
+        return None
+    for ln in reversed(str(r.get("output") or "").splitlines()):
+        if ln.strip().startswith(_VERSIONS_MARK):
+            try:
+                got = json.loads(ln.strip()[len(_VERSIONS_MARK):])
+            except ValueError:
+                return None
+            return got if isinstance(got, dict) else None
+    return None
+
+
+def target_mismatch(eco: str, step: Dict[str, Any], root: str,
+                    targets: Optional[Dict[str, str]]) -> Optional[str]:
+    """Why the environment gate 4 just installed is NOT the plan's target (the reason gate 4 and 5 are `not_run`), or
+    None when every planned package it holds is at its target.
+
+    ⛔ G5 (2026-12-06): NEVER TEST A VERSION OTHER THAN THE PLAN'S TARGET. agent-builder's `uv sync --frozen` installed
+    a stale uv.lock (litellm 1.74.15.post2) the image never reads, and gate 5's verdict was read as one about 1.100.4.
+    ⛔ F8: FAIL CLOSED. A planned package the environment does not hold at all means this install is not the one the
+    fix changes: P3's gate 4 ran the deploy repository's own tooling project (no authlib) and said "passed", and gate 5 ran
+    the unrelated deploy suite. `not_run: <package> not in the installed environment`, never a pass.
+    v1 asks pypi environments (`python` on the ladder's install step); npm's `npm ci` installs the lock gate 1 edited."""
+    if eco != "pypi" or not targets or not step.get("python"):
+        return None
+    got = installed_versions(step["python"], root, sorted(targets))
+    if got is None:
+        return ("not run: the installed versions could not be read back, so whether this environment holds the "
+                "plan's target is unknown")
+    absent = [p for p in sorted(targets) if got.get(p) is None]
+    if absent:
+        return (f"not run: {', '.join(absent)} not in the installed environment "
+                f"({step.get('why') or 'the project install'}), so a build or test on it is not evidence for this fix")
+    wrong = [f"{p} {got[p]} (target {t})" for p, t in sorted(targets.items())
+             if got.get(p) is not None and not rp.same_version("pypi", str(got[p]), str(t))]
+    if not wrong:
+        return None
+    return (f"not run: the install ({step.get('why') or 'the project install'}) put {', '.join(wrong)}, not the plan's "
+            f"target; a build or test on it would not test this fix")
+
+
+#: The lock formats a fresh venv installs with `-r` (the image's own way for a requirements lock).
+_ARTIFACT_FORMATS = ("pip-compile", "requirements")
+ARTIFACT_VENV = ".torana-gate-artifact-{n}"
+
+
+def artifact_locks(locks: Sequence[Dict[str, Any]], copies: Dict[str, str]) -> Dict[str, List[str]]:
+    """repo → the edited requirements locks whose ARTIFACT the root project's install does not build (F8).
+
+    ⛔ P3: the plan edited the deploy repository's `base-image/requirements.lock` (installed by `base-image/Dockerfile`'s
+    `uv pip install -r`), but gate 4 ran the repository's own root project (`uv sync --frozen` on a tooling project
+    with no authlib) and gate 5 its unrelated suite. A lock the root ladder's install already reads with `-r` (the
+    root Dockerfile's own requirement files) is not listed: that install IS its artifact."""
+    out: Dict[str, List[str]] = {}
+    for lk in locks or []:
+        repo, rel = lk.get("repo"), lk.get("file")
+        if lk.get("lock_format") not in _ARTIFACT_FORMATS or repo not in copies or not rel:
+            continue
+        df = test_ladder.dockerfile_python_install(copies[repo])
+        if df and not df["reads_uv_lock"] and os.path.normpath(rel) in {os.path.normpath(f) for f in df["requirements"]}:
+            continue
+        if rel not in out.setdefault(repo, []):
+            out[repo].append(rel)
+    return {k: v for k, v in out.items() if v}
+
+
+def _lock_python(root: str, rel: str) -> Optional[str]:
+    """The Python a requirements lock was compiled for (`--python-version 3.13`, pip-compile's "with Python 3.13")."""
+    try:
+        with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as fh:
+            head = "".join(fh.readline() for _ in range(15))
+    except OSError:
+        return None
+    m = re.search(r"--python-version[= ](\d+\.\d+)", head) or re.search(r"with Python (\d+\.\d+)", head)
+    return m.group(1) if m else None
+
+
+def artifact_step(root: str, rel: str, n: int) -> Dict[str, Any]:
+    """Gate 4's install of the artifact `rel` builds: a fresh venv and `uv pip install -r <rel>`, the image's own
+    install line for a requirements lock (`base-image/Dockerfile:66`)."""
+    venv = ARTIFACT_VENV.format(n=n)
+    py = f"{venv}/bin/python"
+    want = _lock_python(root, rel)
+    script = (f"set -e; uv venv --quiet --allow-existing {('--python ' + want + ' ') if want else ''}{venv}; "
+              f"uv pip install --quiet --python {py} -r {shlex.quote(rel)}")
+    return {"status": test_ladder.DETECTED, "cmd": ["sh", "-c", script], "python": [py],
+            "why": f"{rel} is the artifact this fix changes: installed by itself into a fresh {venv}, as its image does"}
+
+
+def plan_targets(report: Dict[str, Any]) -> Dict[str, str]:
+    """package → the version this PR takes it to: gate 1's landed `to` where it recorded one, else the plan's target.
+    A removal has no target."""
+    out = {str(p["package"]): str(p["target"]) for p in report.get("packages") or []
+           if isinstance(p, dict) and p.get("package") and p.get("target") and not p.get("removal")}
+    for g in report.get("gate_1_resolve") or []:
+        for pkg, v in ((g or {}).get("landed") or {}).items() if isinstance(g, dict) else []:
+            # ⚠️ A `range` landing (G9) holds a SPEC (`>=1.100.4,<2`), not a version: the plan's target stands.
+            if isinstance(v, dict) and isinstance(v.get("to"), str) and not v.get("range"):
+                out[str(pkg)] = v["to"]
+    return out
+
+
 def gate_build_and_tests(copies: Dict[str, str], pristine: Optional[Dict[str, str]] = None,
                          baseline_root: Optional[str] = None,
-                         cov: Optional[Tuple[str, str]] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+                         cov: Optional[Tuple[str, str]] = None,
+                         targets: Optional[Dict[str, str]] = None,
+                         artifacts: Optional[Dict[str, List[str]]] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """FD gates 4 (build) and 5 (tests), on the APPLIED copies, with the project's OWN commands.
 
     `pristine` maps each repository to the tree its applied copy was made FROM (the scope). It is only ever
@@ -1059,12 +1289,44 @@ def gate_build_and_tests(copies: Dict[str, str], pristine: Optional[Dict[str, st
     ecosystems a plan can be built for. Today they match — `manifests.DECLARATION_ECOSYSTEMS` is pypi + npm — so
     every plan that reaches here is one the ladder can read. Adding an ecosystem to the planner without adding a
     rung would open PRs whose gates 4 and 5 can only ever say `not_detected`.
+
+    ⭐ F8 `artifacts` (`artifact_locks`): for a repository whose edited file is a requirements lock the root project
+    does not install, gate 4 installs THAT lock in a fresh venv instead of the root project, reads every planned
+    package back (fail closed), and gate 5 is `not_run`: the repository's suite runs in its own project's
+    environment, which does not take its versions from that lock, so it is not evidence for this fix.
     """
     build: List[Dict[str, Any]] = []
     tests: List[Dict[str, Any]] = []
     baseline = _Baseline(pristine or {}, baseline_root)
     for repo in sorted(copies):
         root = copies[repo]
+        if (artifacts or {}).get(repo):
+            for n, rel in enumerate(artifacts[repo]):
+                step = artifact_step(root, rel, n)
+                if GATE_RENEW is not None and not GATE_RENEW():
+                    raise LeaseLost("the plan's lease was lost before a gate step")
+                v = _gate_step(step, root, repo, "pypi", GATE_INSTALL_TIMEOUT_S)
+                if v["status"] == "failed":
+                    base, unjudged = _pre_existing(step, baseline, repo, "pypi", GATE_INSTALL_TIMEOUT_S, "4 build")
+                    if unjudged:
+                        v = {**v, "why": f"{v['why']}; {unjudged}"}
+                    if base is not None:
+                        v = {**v, "status": "pre_existing",
+                             "why": (f"exited {v['rc']}, but the SAME install also fails on the unmodified copy "
+                                     f"(exited {base['rc']}): not evidence against this fix"),
+                             "baseline": {k: base[k] for k in ("cmd", "rc", "output")}}
+                if v["status"] == "passed":
+                    wrong = target_mismatch("pypi", step, root, targets)
+                    v = {**v, "status": "not_run", "why": wrong, "target_mismatch": True} if wrong \
+                        else {**v, "why": step["why"]}
+                v["artifact"] = rel
+                build.append(v)
+            tests.append({"repo": repo, "ecosystem": "pypi", "status": "not_run",
+                          "why": (f"the fix changes {', '.join(artifacts[repo])}, which this repository's own test "
+                                  f"suite does not install: tests that do not import "
+                                  f"{', '.join(sorted(targets or {})) or 'the planned packages'} from that install "
+                                  f"are not evidence for this fix")})
+            continue
         found = test_ladder.discover(root)
         if not found["ecosystems"]:
             absent = {"repo": repo, "ecosystem": "", "status": "not_detected",
@@ -1091,6 +1353,13 @@ def gate_build_and_tests(copies: Dict[str, str], pristine: Optional[Dict[str, st
                     bucket.append({"repo": repo, "ecosystem": eco, "status": "not_run",
                                    "why": f"the install step did not succeed ({build[-1]['status']}), so the "
                                           f"suite was not run: it would fail for the install's reason"})
+                    continue
+                if which == "test" and any(b.get("repo") == repo and b.get("target_mismatch") for b in build):
+                    # G5: this tree's environment does not hold the plan's target (a `make test` runs in it too),
+                    # so the suite would not test this fix.
+                    bucket.append({"repo": repo, "ecosystem": eco, "status": "not_run",
+                                   "why": next(b["why"] for b in build if b.get("repo") == repo
+                                               and b.get("target_mismatch"))})
                     continue
                 # ⭐ COVERAGE RIDES ON GATE 5'S OWN RUN (§ 3.4.5), replacing its command rather than adding a
                 # second pass. `coverage_request` has already checked that this is the pytest-on-uv step and
@@ -1128,6 +1397,10 @@ def gate_build_and_tests(copies: Dict[str, str], pristine: Optional[Dict[str, st
                     # just written a good coverage report. Measured end to end on a real uv tree, 2026-10-30.
                     if artifact:
                         v = {**v, "coverage_artifact": artifact, "coverage_argv": list(step["cmd"])}
+                    if which == "install" and v["status"] == "passed":
+                        wrong = target_mismatch(eco, step, root, targets)
+                        if wrong:
+                            v = {**v, "status": "not_run", "why": wrong, "target_mismatch": True}
                     bucket.append(v)
                 else:
                     # ⛔ Reported, never dropped: `not_detected` and `unsupported` are ANSWERS a reviewer
@@ -1245,8 +1518,57 @@ def gate_coverage_of_codemod(copies: Dict[str, str], subject: str, codemod: Opti
     return gb.gate_coverage(root, files, run.get("coverage_argv"), artifact=run["coverage_artifact"])
 
 
+_FLOOR = re.compile(r"^(===|==|~=|>=|>)\s*(\S+)$")
+
+
+def floor_reaches(eco: str, spec: str, target: str) -> bool:
+    """G9: does `spec` admit NOTHING below `target`? True when one of its clauses is a floor at or above it
+    (`>=t`, `==t`, `~=t`, `>v` with v ≥ t). A range with no such floor (`<2`) can still install a vulnerable version."""
+    for p in (x.strip() for x in (spec or "").split(",")):
+        m = _FLOOR.match(p)
+        if not m or m.group(2).endswith(".*"):
+            continue
+        if policy.admits(eco, f">={target}", m.group(2)) is True:
+            return True
+    return False
+
+
+def requirement_ranges(root_before: str, root_after: str, lk: Dict[str, Any],
+                       rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """⭐ G9: gate 1 for a package a requirements file declares by RANGE. Such a file has no resolution for it (only
+    an `==` pin is one), so `_resolved` has no version and gate 1 read "resolved at None". The edit is the
+    resolution here too: what the file now admits is judged instead. pkg → `{from, to, ok}` (the specs before and
+    after; ok = every declaration of it in the file has a floor at or above the target, `floor_reaches`)."""
+    if lk.get("lock_format") != "requirements":
+        return {}
+
+    def specs(root: str) -> Dict[str, List[str]]:
+        try:
+            with open(os.path.join(root, lk["file"]), encoding="utf-8") as fh:
+                lines = fh.readlines()
+        except OSError:
+            return {}
+        out: Dict[str, List[str]] = {}
+        for _, name, spec in manifests.parse_requirements(lines):
+            out.setdefault(name, []).append(spec)
+        return out
+
+    was, now = specs(root_before), specs(root_after)
+    out = {}
+    for r in rows:
+        name = normalize(r["package"])
+        after = now.get(name) or []
+        if not after or any(s.startswith("==") and not s.endswith(".*") and "," not in s for s in after):
+            continue                                     # absent, or an exact pin: `_resolved` judges it
+        out[r["package"]] = {"from": ",".join(was.get(name) or []) or None, "to": ",".join(after),
+                             "ok": bool(r.get("target")) and all(floor_reaches(r["ecosystem"], s, r["target"])
+                                                                 for s in after)}
+    return out
+
+
 def gate_resolve(before: Dict[str, str], after: Dict[str, str], rows: List[Dict[str, Any]],
-                 runs: List[Dict[str, Any]]) -> Dict[str, Any]:
+                 runs: List[Dict[str, Any]], ranges: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """`ranges` (G9, `requirement_ranges`): packages a requirements file declares by range, judged by their spec."""
     failed = [r for r in runs if r["rc"] != 0]
     if failed:
         return {"ok": False, "why": "the resolver refused (class 5)", "resolver_output": failed[-1]["output"]}
@@ -1254,6 +1576,13 @@ def gate_resolve(before: Dict[str, str], after: Dict[str, str], rows: List[Dict[
     for r in rows:
         eco, pkg = r["ecosystem"], r["package"]
         was, now = _copies(before, pkg), _copies(after, pkg)
+        if not now and pkg in (ranges or {}):
+            rg = ranges[pkg]
+            landed[pkg] = {"from": rg["from"], "to": rg["to"], "range": True}
+            if not rg["ok"]:
+                short.append(f"{pkg} is declared `{rg['to']}`, which still admits versions below the target "
+                             f"{r['target']}")
+            continue
         # ⭐ THE QUESTION IS "ARE THE COPIES THIS FINDING IS ABOUT FIXED", and `scanned_copies` is which ones
         # those are. ⛔ NOT "every copy of this name": npm installs one package at several versions, and the
         # others are OTHER findings with their own targets. MEASURED on nodejs-goof: async sits at 0.9.0,
@@ -1938,7 +2267,9 @@ def run_group(plan: Dict[str, Any], work: Dict[str, Any], apply: bool, work_dir:
                            "why": f"{timed_out[0]['cmd']} ran past {RESOLVER_TIMEOUT_S} s and was killed"})
             continue
         after = _resolved(copies[lk["repo"]], lk["file"])
-        gates1.append({"lock": name, **gate_resolve(before[key], after, mine, rs)})
+        gates1.append({"lock": name, **gate_resolve(before[key], after, mine, rs,
+                                                    requirement_ranges(scope[lk["repo"]], copies[lk["repo"]], lk,
+                                                                       mine))})
         eco = "npm" if lk["lock_format"] == "npm" else "pypi"
         gates2.append({"lock": name, **gate_blast_radius(before[key], after, mine, eco)})
         co_mover_api_diffs(gates2[-1], copies[lk["repo"]], lk["file"], eco,
@@ -1999,10 +2330,34 @@ def run_group(plan: Dict[str, Any], work: Dict[str, Any], apply: bool, work_dir:
     # passed one (FD § "The PR body is assembled, not written").
     subject_for_cov = plan.get("repo") or ((plan.get("scope") or [{}])[0] or {}).get("repo") or ""
     cov_req = coverage_request(copies, subject_for_cov, report.get("codemod"), group_dir)
-    report["gate_4_build"], report["gate_5_tests"] = (
-        # The baseline's copies sit BESIDE the group dir, so no repository label can collide with them.
-        gate_build_and_tests(copies, scope, f"{group_dir}-baseline", cov=cov_req) if GATES_45
-        else (gate_not_requested(), gate_not_requested()))
+    # ⭐ F13: an earlier run of this plan in the same --work that gated the IDENTICAL tree under the same commands
+    # stands for this one (`reusable_gates_45`, fail closed). P2 ran the ~25 min suite twice on one tree.
+    fp = gates_45_fingerprint(plan, work, copies, changes, artifact_locks(locks, copies), plan_targets(report),
+                              cov_req) if GATES_45 else None
+    reuse = reusable_gates_45((GATES_45_PRIOR or {}).get("report"), fp) if GATES_45_PRIOR else None
+    if reuse:
+        prior_rep = GATES_45_PRIOR.get("report") or {}
+        prior_repo = GATES_45_PRIOR.get("repo")
+        words, at = _reused_words(GATES_45_PRIOR, copies.get(prior_repo) if prior_repo else None,
+                                  changes.get(prior_repo) or [])
+        for g in reuse:
+            g["why"] = f"{g.get('why') or 'passed'} ({words})"
+        report["gate_4_build"], report["gate_5_tests"] = reuse
+        report["gates_45_reused"] = {"commit": at, "words": words,
+                                     "ran_at": prior_rep.get("gates_45_ran_at")
+                                     or (prior_rep.get("gates_45_reused") or {}).get("ran_at")}
+        log(f"gates 4 and 5: {words}")
+    else:
+        report["gate_4_build"], report["gate_5_tests"] = (
+            # The baseline's copies sit BESIDE the group dir, so no repository label can collide with them.
+            gate_build_and_tests(copies, scope, f"{group_dir}-baseline", cov=cov_req, targets=plan_targets(report),
+                                 artifacts=artifact_locks(locks, copies))
+            if GATES_45
+            else (gate_not_requested(), gate_not_requested()))
+        if GATES_45:
+            report["gates_45_ran_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    if fp:
+        report["gates_45_fingerprint"] = fp
     # ⭐ COVERAGE OF THE REWRITTEN LINES, which gates 4 and 5 cannot answer: a green suite proves the project
     # still works, never that it went near the lines the codemod rewrote. Reported on EVERY report, including
     # the class-2 and class-3 ones where it can only say "nothing was rewritten" — an omitted check reads as a
@@ -2355,9 +2710,24 @@ def plan_input(rec: Dict[str, Any], roots: Dict[str, str], subject: str
     the highest fix of its own members, C5, so no CI runner needs another subject's members), an override's target
     replaces it, and locks are the union. Edits are the plan's `effective_edits`; only the plan's `locks` are
     recompiled."""
-    target, eco = rec["target_repository"], rec["ecosystem"]
+    target = rec["target_repository"]
     if target not in roots:
         raise KeyError(target)
+    rows, group = record_group(rec)
+    scope = [{"repo": subject, "path": roots[subject], "commit": None}] if subject in roots else []
+    if target != subject:
+        scope.append({"repo": target, "path": roots[target], "commit": None})
+    for s in scope:
+        s["commit"] = rp._git_head(s["path"])
+    plan = {"engine": rec.get("engine_version"), "repo": subject, "scope": scope, "groups": [group], "rows": rows}
+    work = {"index": 0, "class": group["class"], "dev_only": bool(rec.get("dev_only")), "rows": rows}
+    return plan, work, {target: set(rec.get("allowed_files") or [])}
+
+
+def record_group(rec: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """(merged rows, the planner-shaped group) of a server plan record, with no local checkout needed. `plan_input`
+    adds the scope; `vet_case.py` reviews exactly this group when it is handed the record (G7)."""
+    target, eco = rec["target_repository"], rec["ecosystem"]
     eff = {p["package"]: p for p in rec.get("effective_packages") or rec.get("packages") or []}
     over = rec.get("override_packages") or []
     over = {o["package"]: o.get("target") for o in over} if isinstance(over, list) else dict(over)
@@ -2411,11 +2781,6 @@ def plan_input(rec: Dict[str, Any], roots: Dict[str, str], subject: str
                              **{k: e[k] for k in ("action", "from", "to", "needs_human") if k in e}})
     rows = [merged[k] for k in sorted(merged)]
     cls = str(rec.get("remediation_class") or 2)
-    scope = [{"repo": subject, "path": roots[subject], "commit": None}] if subject in roots else []
-    if target != subject:
-        scope.append({"repo": target, "path": roots[target], "commit": None})
-    for s in scope:
-        s["commit"] = rp._git_head(s["path"])
     group = {"class": cls, "resolve": {"repo": rec["resolve_repository"], "file": rec["resolve_file"],
                                        "lock_format": rec.get("lock_format")},
              "dev_only": bool(rec.get("dev_only")), "packages": [
@@ -2423,9 +2788,7 @@ def plan_input(rec: Dict[str, Any], roots: Dict[str, str], subject: str
                                         "alert_ids", "removal", "blocked_on") if r.get(k) not in (None, False, [])}
                  for r in rows], "edits": [e for r in rows for e in r["edits"]], "commands": [],
              "evidence": list(rec.get("evidence") or [])}
-    plan = {"engine": rec.get("engine_version"), "repo": subject, "scope": scope, "groups": [group], "rows": rows}
-    work = {"index": 0, "class": cls, "dev_only": bool(rec.get("dev_only")), "rows": rows}
-    return plan, work, {target: set(rec.get("allowed_files") or [])}
+    return rows, group
 
 
 def _write(path: str, data: Any) -> str:
@@ -2537,7 +2900,8 @@ def run_gates_45_on(report: Dict[str, Any], copies: Dict[str, str], scope: Dict[
                     subject: str) -> Dict[str, Any]:
     """Gates 4/5 and the rewritten-lines coverage on applied `copies` against `scope`, as `run_group` runs them."""
     cov_req = coverage_request(copies, subject, report.get("codemod"), group_dir)
-    g4, g5 = gate_build_and_tests(copies, scope, f"{group_dir}-baseline", cov=cov_req)
+    g4, g5 = gate_build_and_tests(copies, scope, f"{group_dir}-baseline", cov=cov_req, targets=plan_targets(report),
+                                  artifacts=artifact_locks(report.get("locks") or [], copies))
     return {"gate_4_build": g4, "gate_5_tests": g5,
             "gate_5_coverage": gate_coverage_of_codemod(copies, subject, report.get("codemod"), g5)}
 
@@ -2829,6 +3193,70 @@ def build_commit(top: str, base_sha: str, copy_root: str, changed: List[str], me
     return sha
 
 
+#: Local-only settings the private clone inherits from the developer's checkout: who commits and how it pushes.
+_CLONE_CONFIG = re.compile(r"^(user\.|core\.sshcommand$|credential\.|url\..*\.(insteadof|pushinsteadof)$|gpg\.|"
+                           r"commit\.gpgsign$|tag\.gpgsign$|http\.)", re.I)
+#: Which run made each branch in the private clone: `{branch: {plan_id, commit}}`.
+_BRANCHES_FILE = "branches.json"
+
+
+def private_clone(top: str, work_dir: str) -> str:
+    """⛔ F11: the lane's OWN clone under `--work`, never the developer's checkout. P3 put `torana/alert-…` branches
+    into the shared checkouts' refs, and a second run then refused its own stale branch. `git clone --shared
+    --no-checkout` borrows the checkout's objects (no download, no working tree); `origin` is pointed at the
+    checkout's own origin, and its local identity and push settings are copied. Reused when it already exists."""
+    clone = os.path.join(work_dir, "clone")
+    if not os.path.isdir(os.path.join(clone, ".git")):
+        rc, _, err = git(work_dir, "clone", "--quiet", "--shared", "--no-checkout", top, clone)
+        if rc != 0:
+            raise Refused(f"cannot make the private clone of {top}: {err[-300:]}")
+    rc, url, err = git(top, "remote", "get-url", "origin")
+    if rc != 0 or not url:
+        raise Refused(f"{top} has no `origin` remote: {err[-200:]}")
+    git(clone, "remote", "set-url", "origin", url)
+    rc, push_url, _ = git(top, "config", "--get", "remote.origin.pushurl")
+    if rc == 0 and push_url:
+        git(clone, "config", "remote.origin.pushurl", push_url)
+    rc, local, _ = git(top, "config", "--local", "--list")
+    for line in (local.splitlines() if rc == 0 else []):
+        k, _, v = line.partition("=")
+        if _CLONE_CONFIG.match(k):
+            git(clone, "config", k, v)
+    return clone
+
+
+def _branch_record(work_dir: str) -> Dict[str, Any]:
+    try:
+        with open(os.path.join(work_dir, _BRANCHES_FILE), encoding="utf-8") as fh:
+            got = json.load(fh)
+        return got if isinstance(got, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def set_gates_45_prior(prior: Optional[Dict[str, Any]]) -> None:
+    """Install (or clear) the earlier report `run_group` may reuse gates 4-5 from (F13)."""
+    global GATES_45_PRIOR
+    GATES_45_PRIOR = prior
+
+
+def _prior_gates(work_dir: str, probe_path: str, branch: str, plan_id: str, clone: str, target: str,
+                 base_sha: str) -> Optional[Dict[str, Any]]:
+    """F13: what the last run of this lane in `work_dir` recorded: its group report (`probe-report.json`, the file
+    every run already writes) and the commit it made for THIS plan (`branches.json`). None when either is missing or
+    unreadable: the gates then run. The report's own fingerprint decides whether it applies (`reusable_gates_45`)."""
+    try:
+        with open(probe_path, encoding="utf-8") as fh:
+            groups = json.load(fh).get("groups")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(groups, list) or len(groups) != 1 or not isinstance(groups[0], dict):
+        return None
+    made = _branch_record(work_dir).get(branch) or {}
+    commit = made.get("commit") if made.get("plan_id") == plan_id else None
+    return {"report": groups[0], "commit": commit, "top": clone, "repo": target, "base_sha": base_sha}
+
+
 def _same_change(top: str, a: str, b: str) -> bool:
     """Two commits carry the same change: the same tree on the same parent."""
     trees = [git(top, "rev-parse", f"{c}^{{tree}}")[1] for c in (a, b)]
@@ -2894,13 +3322,19 @@ def run_commit(a: argparse.Namespace) -> int:
                     "remote is not the forge URL)")
     branch = f"torana/alert-{rec['primary_alert_id']}"
     result["branch"] = branch
+    # ⛔ F11: every ref this lane writes (the fetched base, the branch) lives in its own clone under --work.
+    try:
+        clone = private_clone(top, work_dir)
+    except Refused as exc:
+        return done("refused", 2, str(exc), "pass the target repository's checkout as --repo")
+    result["clone"] = clone
     # I-33: no ad-hoc `gh auth status` here. The readiness pre-flight below asks it (`gh_cli`), in the one
     # vocabulary with who fixes it; a second check in other words answered first and named no fixer.
-    rc, _, err = git(top, "fetch", "--quiet", "origin", base)
+    rc, _, err = git(clone, "fetch", "--quiet", "origin", f"+refs/heads/{base}:refs/remotes/origin/{base}")
     if rc != 0:
         return done("refused", 2, f"cannot fetch origin/{base}: {err[-300:]}",
                     "check the network and your access to origin, or pass --base-branch <the default branch>")
-    rc, base_sha, err = git(top, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{base}^{{commit}}")
+    rc, base_sha, err = git(clone, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{base}^{{commit}}")
     if rc != 0 or not base_sha:
         return done("refused", 2, f"origin/{base} does not exist", "pass --base-branch <the default branch>")
     result["base_sha"] = base_sha
@@ -2935,7 +3369,7 @@ def run_commit(a: argparse.Namespace) -> int:
     set_gate_renew(_renew if lease_id else None)
     try:
         try:
-            plan, work, allowed = plan_input(rec, {target: top}, target)
+            plan, work, allowed = plan_input(rec, {target: clone}, target)
         except Refused as exc:
             return done("error", 1, str(exc))
         for s in plan["scope"]:
@@ -2953,12 +3387,17 @@ def run_commit(a: argparse.Namespace) -> int:
                         "re-run the triage flow's draft step",
                         "pass --codemod-drafts DIR with the accepted drafts from the probe run")
         try:
+            set_gates_45_prior(_prior_gates(work_dir, probe_path, branch, rec["id"], clone, target, base_sha))
             report = run_group(plan, work, True, work_dir, allowed_files=allowed)
         except LeaseLost as exc:
             # ⛔ NOTHING IS OPENED. Another run owns this plan now; pushing a branch or opening a PR here
             # is exactly the duplicate the lease exists to prevent.
             return done("busy", 4, f"the lease was lost while the gates ran: {exc}",
                         "rerun later; another run holds this repository's lease")
+        finally:
+            set_gates_45_prior(None)
+        if report.get("gates_45_reused"):
+            result["gates_45_reused"] = report["gates_45_reused"]
         _write(probe_path, {"groups": [report]})
         drift = _codemod_drift(stored_cm, report.get("codemod") or {})
         if drift:
@@ -2980,7 +3419,7 @@ def run_commit(a: argparse.Namespace) -> int:
         changed = (report.get("gate_3_lane") or {}).get("changed", {}).get(target) or []
         if not changed:
             return done("not_ready", 1, f"the fix changes nothing on origin/{base}", "nothing to commit")
-        commit = build_commit(top, base_sha, os.path.join(work_dir, f"group-{work['index']}", copy_label(target)), changed,
+        commit = build_commit(clone, base_sha, os.path.join(work_dir, f"group-{work['index']}", copy_label(target)), changed,
                               text["commit_message"], os.path.join(work_dir, "laptop.index"))
     except Refused as exc:
         return done("error", 1, str(exc))
@@ -2993,26 +3432,39 @@ def run_commit(a: argparse.Namespace) -> int:
     result.update(draft=bool(text.get("draft")), draft_reasons=text.get("draft_reasons") or [])
 
     status = "committed"
-    rc, local, _ = git(top, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
-    remote = _remote_head(top, branch)
+    rc, local, _ = git(clone, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
+    local = local if rc == 0 and local else None
+    remote = _remote_head(clone, branch)
     if remote:                                   # its objects, so the comparison below can read its tree
-        git(top, "fetch", "--quiet", "origin", f"refs/heads/{branch}")
-    for where, sha in (("locally", local if rc == 0 else None), ("on origin", remote)):
-        if sha and not _same_change(top, sha, commit):
+        git(clone, "fetch", "--quiet", "origin", f"refs/heads/{branch}")
+    made = _branch_record(work_dir).get(branch) or {}
+    old = _ZERO
+    if local and not _same_change(clone, local, commit) and local != remote \
+            and made.get("plan_id") == rec["id"] and made.get("commit") == local:
+        # ⭐ F11: OUR OWN stale branch. An earlier run of THIS plan made it in this private clone and never pushed it;
+        # origin/<base> moved since (P3: 25 minutes of gates), and this run has just gated the fix on the new base.
+        # Replacing it is safe: nothing else has it. The update is compare-and-swap on the old sha.
+        log(f"{branch} @{local[:12]} was this plan's earlier, unpushed commit on an older base: replaced")
+        old, local = local, None
+    for where, sha in (("locally", local), ("on origin", remote)):
+        if sha and not _same_change(clone, sha, commit):
             return done("refused", 2, f"{branch} already exists {where} with different content",
-                        f"look at it (`git log -p origin/{base}..{sha}`); if it is stale, delete it yourself, then "
-                        "rerun. This tool never deletes or force-pushes a branch")
-    if rc == 0 and local:
+                        f"look at it (`git -C {clone} log -p origin/{base}..{sha}`); if it is stale, delete it "
+                        "yourself, then rerun. This tool never deletes or force-pushes a branch")
+    if local:
         commit, status = local, "already_committed"
     elif remote:
         commit, status = remote, "already_committed"
-    rc_ref, _, err = (0, "", "") if status == "already_committed" and rc == 0 else \
-        git(top, "update-ref", f"refs/heads/{branch}", commit, _ZERO)
+    rc_ref, _, err = (0, "", "") if status == "already_committed" and local else \
+        git(clone, "update-ref", f"refs/heads/{branch}", commit, old)
     if rc_ref != 0:
         return done("error", 1, f"cannot create {branch}: {err}")
+    rec_b = _branch_record(work_dir)
+    rec_b[branch] = {"plan_id": rec["id"], "commit": commit}
+    _write(os.path.join(work_dir, _BRANCHES_FILE), rec_b)
     result["commit"] = commit
     log(f"{'already committed' if status == 'already_committed' else 'committed'} {branch} @{commit[:12]}")
-    look = f"`git switch {branch}` to look at it"
+    look = f"`git -C {clone} show {commit[:12]}` to look at it"
     if not a.push_pr:
         return done(status, 0, None, f"{look}; rerun with --push-pr to push it and open the PR")
 
@@ -3050,7 +3502,7 @@ def run_commit(a: argparse.Namespace) -> int:
         torana(["remediation-plan", rec["id"], "release-pr", "--claim-id", claim, "--reason", reason[:500]])
 
     if remote != commit:
-        rc, _, err = git(top, "push", "-u", "origin", f"refs/heads/{branch}:refs/heads/{branch}")
+        rc, _, err = git(clone, "push", "origin", f"refs/heads/{branch}:refs/heads/{branch}")
         if rc != 0:
             release(f"git push: {err[-300:]}")
             return done("error", 1, f"git push failed: {err[-400:]}",

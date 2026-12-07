@@ -24,6 +24,7 @@ Stdlib-only so it runs in the skill sandbox (matches build_sarif.py / osv_lookup
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import os
 import shutil
@@ -480,6 +481,11 @@ def _run_engine(
         if name in _SCA_SCOPE_ENGINES and post and os.path.exists(engine_out):
             scope = _scope_from_trivy_json(engine_out)
             if scope:
+                # G11: which dependency files EXIST at the commit, so the server can retire the
+                # findings of a deleted or moved lock file (it can never be a target again).
+                tree = _tree_from_git(repo)
+                if tree:
+                    scope["tree"] = tree
                 st.setdefault("coverage", {}).update(scope)
         # WHICH RULES produced this run, recorded beside what they found. Without it a
         # finding-count delta between two scans cannot be attributed: the code may have
@@ -634,6 +640,76 @@ def _scope_from_trivy_json(path: str) -> Optional[Dict[str, Any]]:
     }
 
 
+#: G11. File-name patterns (fnmatch, case-sensitive, matched against the BASENAME) of the
+#: dependency files an SCA engine reads. Over-inclusion is safe: the listing is filtered by
+#: these same patterns, so a name listed here and absent from the listing IS absent. A name
+#: missing here only means its rows keep today's hold.
+_SCA_MANIFEST_PATTERNS = (
+    # Python
+    "uv.lock", "poetry.lock", "pdm.lock", "Pipfile", "Pipfile.lock", "pyproject.toml",
+    "requirements*.txt", "requirements*.lock", "setup.py", "setup.cfg", "*.egg-info",
+    # JavaScript
+    "package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
+    "bun.lock", "bun.lockb",
+    # Go, Rust, Ruby, PHP
+    "go.mod", "go.sum", "Cargo.lock", "Cargo.toml", "Gemfile", "Gemfile.lock", "*.gemspec",
+    "composer.json", "composer.lock",
+    # JVM
+    "pom.xml", "*.gradle", "*.gradle.kts", "gradle.lockfile", "*.jar", "*.war", "*.ear", "*.par",
+    "*.sbt", "build.sbt.lock",
+    # .NET
+    "packages.lock.json", "packages.config", "*.deps.json", "*.csproj", "*.vbproj", "*.fsproj",
+    "Directory.Packages.props",
+    # others Trivy reads
+    "pubspec.lock", "Package.resolved", "Podfile.lock", "mix.lock", "conan.lock", "Manifest.toml",
+)
+
+#: Above this many listed files the listing is left out (the server then holds, as before).
+_TREE_MAX_MANIFESTS = 5000
+
+
+def _tree_from_git(repo: str) -> Optional[Dict[str, Any]]:
+    """G11. The tracked dependency files at the scanned commit — `coverage.tree`.
+
+    ⛔ WHY. The server retires an SCA finding only when this scan EXAMINED its file. A lock
+    file that was deleted or moved can never be examined again, so its findings were held
+    forever (agent-builder#326 deleted `uv.lock`: 22 rows open after a full scan). This
+    listing lets the server prove the file is gone AT THE SCANNED COMMIT and retire them.
+
+    Returns None — no proof, the server keeps holding — unless `repo` IS the repository root
+    (a subdirectory scan cannot speak for the rest of the tree) and the commit and its tree
+    can be read. Lists the COMMIT (`git ls-tree`), not the working tree: the claim the
+    server checks is "absent at `revisionId`", and it refuses a listing of another commit.
+    """
+    try:
+        top = _git(repo, "rev-parse", "--show-toplevel")
+        if not top or os.path.realpath(top) != os.path.realpath(repo):
+            return None
+        commit = _git(repo, "rev-parse", "--verify", "HEAD^{commit}")
+        if not commit:
+            return None
+        out = subprocess.run(["git", "-C", repo, "ls-tree", "-r", "-z", "--name-only", commit],
+                             capture_output=True, timeout=120)
+        if out.returncode != 0:
+            return None
+        paths = [p for p in out.stdout.decode("utf-8", "surrogateescape").split("\0") if p]
+    except Exception:  # noqa: BLE001 — a missing listing HOLDS, never retires
+        return None
+    listed = sorted(p for p in paths
+                    if any(fnmatch.fnmatchcase(p.rsplit("/", 1)[-1], g)
+                           for g in _SCA_MANIFEST_PATTERNS))
+    if len(listed) > _TREE_MAX_MANIFESTS:
+        return None
+    return {
+        "commit": commit,
+        "root": True,
+        "patterns": list(_SCA_MANIFEST_PATTERNS),
+        "manifests": listed,
+        "manifests_listed": len(listed),
+        "source": "git ls-tree -r <commit>, basenames matching patterns",
+    }
+
+
 def _coverage_note(cov: Optional[Dict[str, Any]]) -> str:
     """One-line human summary for the per-engine console line. Empty when the engine
     read everything it was given — silence means full coverage, not missing data."""
@@ -716,6 +792,8 @@ def _select_and_run(
         # Diff-scan (§3.4.4): restrict this engine's SARIF to the changed set, then
         # re-count so the printed summary reflects the restricted findings.
         if restrict_to is not None and st.get("status") == "ran" and st.get("sarif"):
+            # G11: a diff scan proves nothing about absence; never ship a tree listing with it.
+            (st.get("coverage") or {}).pop("tree", None)
             _restrict_sarif_file(st["sarif"], restrict_to)
             try:
                 doc = json.load(open(st["sarif"], encoding="utf-8"))

@@ -10,9 +10,18 @@ executes; this is the same ladder as code, so the apply job and the skill read o
 
 THE LADDER, v1 (uv and npm, as phase 2):
 
-  pypi   install  uv.lock                  → `uv sync --frozen`
-                  poetry.lock / no lock    → unsupported (v1 runs uv only; without a lock an install re-resolves)
-         test     pytest configured        → `uv run --frozen pytest` (uv.lock) or `pytest`
+  pypi   install  a root Dockerfile that installs the project (`pip install .`, `uv pip install -e .`, …) and does
+                  not read uv.lock         → the IMAGE's way (G5, 2026-12-06): a fresh `.torana-gate-venv`, the
+                                             `-r` files the Dockerfile installs, then `-e .[test/tests/dev]` + pytest.
+                                             unsupported when it needs what only the image build has (a git-ignored
+                                             requirement file, a `name @ file:///app/...` wheel)
+                  uv.lock                  → `uv sync --frozen`
+                  poetry.lock              → unsupported (v1 runs uv only)
+                  no lock, no Dockerfile, a `[project]` / setup.py → the PACKAGE's way: the same venv, `-e .[…]`
+                  else                     → unsupported
+         test     pytest configured        → `.torana-gate-venv/bin/python -m pytest` (venv routes) or
+                                             `uv run --frozen pytest` (uv.lock); ⛔ NOT RUN when the install is not
+                                             detected: a suite on whatever is installed here does not test the target
                   (pytest.ini, pyproject `[tool.pytest.ini_options]`, setup.cfg `[tool:pytest]`, tox.ini `[pytest]`,
                   a root conftest.py)
                   else a tox.ini with `[tox]` or `[testenv]` → `tox`
@@ -22,7 +31,11 @@ THE LADDER, v1 (uv and npm, as phase 2):
                   ... run by KARMA (see `karma_runner`)    → `npm test -- --watch=false --browsers=ChromeHeadless`
                                                              (`-- --single-run --browsers=ChromeHeadless` for a bare
                                                              `karma start`)
-  make   test     a `test:` target in the root Makefile → `make test` (the old ladder's middle rung)
+  make   test     a `test:` target in the root Makefile → `make test` (the old ladder's middle rung); not run in
+                  a Python project (G5: its environment cannot be checked against the target)
+
+  ⭐ Every DETECTED pypi install carries `python`: the argv that runs this environment's interpreter. Gate 4 asks it
+  which version of each planned package it installed, and a version other than the plan's target is never tested.
 
 ⛔ A GATE COMMAND MUST END BY ITSELF AND NEVER OPEN A WINDOW. Karma's defaults are watch mode and a real browser:
 on 2026-10-29 gate 5 on an Angular app (`ng test`) opened a visible Chrome on the developer's screen, finished its
@@ -51,6 +64,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -134,21 +148,156 @@ def pytest_config(root: str) -> Optional[str]:
     return None
 
 
+#: The scratch environment the Dockerfile route installs into, inside the applied copy (pytest skips a venv).
+GATE_VENV = ".torana-gate-venv"
+_RUN = re.compile(r"^\s*RUN\s+(?P<cmd>.*)$", re.I)
+_COPY = re.compile(r"^\s*(?:COPY|ADD)\s+(?P<args>.*)$", re.I)
+#: An install of THE PROJECT ITSELF: `pip install .`, `pip install -e .`, `uv pip install .[x]`, `uv-pip-install -e .`
+_INSTALLS_PROJECT = re.compile(r"\b(?:uv[ -]pip[ -]install|pip3?\s+install|python3?\s+-m\s+pip\s+install)\b"
+                               r"[^;&|]*?\s(?:-e\s+)?\.(?:\[[^\]]*\])?(?=\s|$|;|&|\|)")
+_REQ_FILE = re.compile(r"\b(?:uv[ -]pip[ -]install|pip3?\s+install|python3?\s+-m\s+pip\s+install)\b[^;&|]*?"
+                       r"\s(?:-r|--requirement)\s+(?P<f>\S+)")
+_DIRECT_FILE = re.compile(r"@\s*file://(?P<path>/[^\s;\"']+)")
+
+
+def _dockerfile_logical_lines(text: str) -> List[Tuple[int, str]]:
+    """(first line number, instruction) with `\\` continuations joined and comment lines dropped."""
+    out: List[Tuple[int, str]] = []
+    cur, start = "", 0
+    for n, raw in enumerate(text.splitlines(), 1):
+        ln = raw.strip()
+        if ln.startswith("#") and not cur:
+            continue
+        if ln.startswith("#"):
+            continue
+        if not cur:
+            start = n
+        if ln.endswith("\\"):
+            cur += ln[:-1] + " "
+            continue
+        cur += ln
+        if cur.strip():
+            out.append((start, cur.strip()))
+        cur = ""
+    if cur.strip():
+        out.append((start, cur.strip()))
+    return out
+
+
+def dockerfile_python_install(root: str) -> Optional[Dict[str, Any]]:
+    """How the root `Dockerfile` installs this Python project, or None when it does not install it.
+
+    `{"file", "line", "reads_uv_lock", "requirements": [files under root it installs with -r]}`. ⛔ G5 (2026-12-06):
+    the image is what ships, so the gates install the way IT does. A repository can carry a `uv.lock` the image never
+    reads (it installs `pyproject.toml` on a base image): `uv sync --frozen` on that lock tested litellm 1.74.15.post2
+    while the plan's target was 1.100.4."""
+    text = _read(root, "Dockerfile")
+    if text is None:
+        return None
+    lines = _dockerfile_logical_lines(text)
+    reads_uv_lock = any(re.search(r"\buv\s+sync\b", c) for _, c in lines if _RUN.match(c)) or any(
+        re.search(r"(^|\s|/)uv\.lock(\s|$)", (m.group("args") if m else "")) for m in map(_COPY.match, (c for _, c in lines)))
+    where, reqs = None, []
+    for n, c in lines:
+        m = _RUN.match(c)
+        if not m:
+            continue
+        cmd = m.group("cmd")
+        for r in _REQ_FILE.finditer(cmd):
+            f = r.group("f").strip("'\"")
+            f = f[2:] if f.startswith("./") else f
+            if not os.path.isabs(f) and f not in reqs:
+                reqs.append(f)
+        if where is None and _INSTALLS_PROJECT.search(cmd):
+            where = n
+    if where is None:
+        return None
+    return {"file": "Dockerfile", "line": where, "reads_uv_lock": bool(reads_uv_lock), "requirements": reqs}
+
+
+def _unreachable_direct_refs(root: str) -> List[str]:
+    """`name @ file:///abs/path` dependencies in pyproject.toml whose path does not exist here (an image-only path such
+    as `/app/deps/x.whl`): nothing outside that image can install them."""
+    data = _toml(_read(root, "pyproject.toml") or "") or {}
+    proj = data.get("project") or {}
+    deps = list(proj.get("dependencies") or [])
+    out = []
+    for d in deps:
+        m = _DIRECT_FILE.search(str(d))
+        if m and not os.path.exists(m.group("path")):
+            out.append(f"{str(d).split('@', 1)[0].strip()} from file://{m.group('path')}")
+    return out
+
+
+def _test_extras(root: str) -> List[str]:
+    data = _toml(_read(root, "pyproject.toml") or "") or {}
+    opt = (data.get("project") or {}).get("optional-dependencies") or {}
+    return [k for k in ("test", "tests", "dev") if k in opt]
+
+
+def _image_route(root: str, df: Dict[str, Any]) -> Dict[str, Any]:
+    """The install step that mirrors the Dockerfile: a fresh venv, the requirement files the image installs, then the
+    project (and pytest) on top — so the plan's edited manifest, not a lock the image never reads, picks versions.
+    `df` None = the PACKAGE route (no lock, no Dockerfile): installed as `pip install .` would."""
+    if df is None:
+        df = {"file": None, "line": None, "requirements": []}
+        where = "no lock and no Dockerfile: installed as a package, the way `pip install .` does"
+    else:
+        where = f"{df['file']}:{df['line']} installs the project"
+    missing = [f for f in df["requirements"] if not _exists(root, f)]
+    if missing:
+        return _step(UNSUPPORTED, f"{where}, but the requirement file(s) it installs are not in the repository "
+                                  f"({', '.join(missing)}): a build step outside it makes them")
+    unreachable = _unreachable_direct_refs(root)
+    if unreachable:
+        return _step(UNSUPPORTED, f"{where}, but pyproject.toml takes {'; '.join(unreachable)}, a path only the "
+                                  f"image build has: it cannot be installed outside the image")
+    extras = _test_extras(root)
+    target = "." + (f"[{','.join(extras)}]" if extras else "")
+    reqs = " ".join(f"-r {shlex.quote(f)}" for f in df["requirements"])
+    py = f"{GATE_VENV}/bin/python"
+    script = (f"set -e; uv venv --quiet --allow-existing {GATE_VENV}; "
+              f"uv pip install --quiet --python {py} {reqs} -e {shlex.quote(target)} pytest").replace("  ", " ")
+    how = (f"{where} (not uv.lock): installed the same way into {GATE_VENV}" if df["file"] else
+           f"{where}, into {GATE_VENV} (other versions resolve fresh; the plan's target is checked after the install)")
+    return {**_step(DETECTED, how + (f", with {', '.join(df['requirements'])}" if df["requirements"] else ""),
+                    ["sh", "-c", script]), "python": [py]}
+
+
+def _installable_package(root: str) -> bool:
+    """A PEP 621 `[project]` table or a setup.py: something `pip install .` can build."""
+    data = _toml(_read(root, "pyproject.toml") or "") or {}
+    return isinstance(data.get("project"), dict) or _exists(root, "setup.py")
+
+
 def python_ladder(root: str) -> Optional[Dict[str, Any]]:
     if not any(_exists(root, f) for f in ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt")):
         return None
     uv = _exists(root, "uv.lock")
-    if uv:
-        install = _step(DETECTED, "uv.lock at the root", ["uv", "sync", "--frozen"])
+    df = dockerfile_python_install(root)
+    venv = False                                    # installed into GATE_VENV (the image's or the package's way)
+    if df and not df["reads_uv_lock"]:
+        install, venv, manager = _image_route(root, df), True, "image"
+    elif uv:
+        install = {**_step(DETECTED, "uv.lock at the root" + (" (the Dockerfile installs it too)" if df else ""),
+                           ["uv", "sync", "--frozen"]), "python": ["uv", "run", "--frozen", "--no-sync", "python"]}
+        manager = "uv"
     elif _exists(root, "poetry.lock"):
-        install = _step(UNSUPPORTED, "poetry.lock at the root: v1 installs uv projects only")
+        install, manager = _step(UNSUPPORTED, "poetry.lock at the root: v1 installs uv projects only"), None
+    elif _installable_package(root):
+        install, venv, manager = _image_route(root, None), True, "package"
     else:
-        install = _step(UNSUPPORTED, "no uv.lock at the root: an install without a lock re-resolves, so it would "
-                                     "not test the locked versions")
+        install, manager = _step(UNSUPPORTED, "no uv.lock, no Dockerfile that installs the project and nothing "
+                                              "`pip install .` can build at the root"), None
     where = pytest_config(root)
-    if where:
+    if where and install["status"] != DETECTED:
+        # ⛔ G5: a suite run on whatever happens to be installed here does not test the plan's target, and its
+        # verdict would be read as one that did. Not run, with the install's reason.
+        test = _step(NOT_DETECTED, f"pytest configured in {where}, but not run: there is no install of this "
+                                   f"project to run it on ({install['why']})")
+    elif where:
         test = _step(DETECTED, f"pytest configured in {where}",
-                     ["uv", "run", "--frozen", "pytest"] if uv else ["pytest"])
+                     [f"{GATE_VENV}/bin/python", "-m", "pytest"] if venv else ["uv", "run", "--frozen", "pytest"])
     elif {"tox", "testenv"} & set(_ini_sections(root, "tox.ini")):
         test = _step(DETECTED, "tox.ini declares [tox] / [testenv]", ["tox"])
     else:
@@ -156,7 +305,7 @@ def python_ladder(root: str) -> Optional[Dict[str, Any]]:
             os.path.join(root, "tests")) else ""
         test = _step(NOT_DETECTED, "no pytest configuration (pytest.ini, pyproject [tool.pytest.ini_options], "
                                    "setup.cfg [tool:pytest], tox.ini [pytest], conftest.py) and no tox.ini" + hint)
-    return {"ecosystem": "pypi", "manager": "uv" if uv else None, "install": install, "test": test}
+    return {"ecosystem": "pypi", "manager": manager, "install": install, "test": test}
 
 
 # ── npm ──────────────────────────────────────────────────────────────────────────────
@@ -257,6 +406,15 @@ def discover(root: str) -> Dict[str, Any]:
     nested project is its own checkout to the gates."""
     root = os.path.abspath(root)
     found = [x for x in (python_ladder(root), npm_ladder(root), make_ladder(root)) if x]
+    py = next((x for x in found if x["ecosystem"] == "pypi"), None)
+    mk = next((x for x in found if x["ecosystem"] == "make"), None)
+    if py and mk and mk["test"]["status"] == DETECTED and py["manager"] != "uv":
+        # ⛔ G5: `make test` in a Python project runs the suite in an environment of its own choosing, typically
+        # `uv run` on the root uv.lock. That is the environment gate 4 checked only when the pypi step installed that
+        # same uv.lock; otherwise (the image's or the package's way, or no install) it may hold another version.
+        mk["test"] = _step(NOT_DETECTED, "a test: target in the root Makefile, not run: it would run this Python "
+                                         "project's suite in an environment this runner cannot check against the "
+                                         "plan's target (the pypi step runs the suite where it can)")
     tests = [x for x in found if x["test"]["status"] == DETECTED]
     return {"ladder": LADDER_VERSION, "root": root, "ecosystems": found,
             "tests": DETECTED if tests else NOT_DETECTED}

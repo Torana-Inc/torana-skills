@@ -3,8 +3,11 @@
 
 FIX_PR_CODE_MEASURES_LLM_VETS_SPEC.md § 5 (contract), § 5.1 (vet.json, FROZEN), § 10 (slice 1).
 
+    vet_case.py --plan rec.json --report commit/probe-report.json --out vet.json [--loop 0]
+        (rec.json = `torana remediation-plan <ID> get --format json`: plan id, fingerprint and the group come from it)
     vet_case.py --plan plan.json --group N --report commit.json --plan-id ID --fingerprint sha256:… \\
                 --tree LABEL=PATH [--tree …] [--api-diff-file diffs.json] --out vet.json [--loop 0]
+        (planner output: name the group and the plan)
 
 1. BUILD a case dir: PROPOSAL.md + proposal.json (the group: verdict, edits, evidence, API diff, the nine
    assumptions as data, the gates, the diff). The reviewer sees what code CLAIMED, so it can check it.
@@ -124,6 +127,37 @@ def _group(plan: Dict[str, Any], index: int) -> Dict[str, Any]:
     if 0 <= index < len(groups):
         return groups[index]
     raise VetError(f"the plan has no group {index}")
+
+
+def is_plan_record(doc: Dict[str, Any]) -> bool:
+    """A server plan record (`torana remediation-plan <ID> get --format json`), not planner output."""
+    return not isinstance(doc.get("groups"), list) and "target_repository" in doc and "id" in doc
+
+
+def plan_of(doc: Dict[str, Any]) -> Dict[str, Any]:
+    """The planner-shaped plan (`{"groups": [...]}`) the case is built from.
+
+    ⛔ G7 (2026-12-06): the DOCUMENTED input is the plan RECORD, which has no top-level `planner_group`: the stored
+    planner output sits under `remediation_plan_rows[*].planner_group` and covers the whole PR set (every repo's edits),
+    so it is not this PR either. A record is turned into ITS OWN group the way `remediation_apply.py --plan-id` applies
+    it (`record_group`: effective packages and edits of this target only); `--group` does not apply (one plan = one
+    group). Planner output (`--plan plan.json --group N`) is used as it is."""
+    if isinstance(doc.get("planner_group"), dict) and isinstance(doc["planner_group"].get("groups"), list):
+        return doc["planner_group"]
+    if not is_plan_record(doc):
+        return doc
+    import remediation_apply as _ra  # lazy: remediation_apply imports this module
+    rows, group = _ra.record_group(doc)
+    by = {(r.get("ecosystem"), r.get("package")): r for r in rows}
+    for p in group.get("packages") or []:
+        row = by.get((p.get("ecosystem"), p.get("package"))) or {}
+        if row.get("target_line") and not p.get("target_line"):
+            p["target_line"] = row["target_line"]
+        if not p.get("assumptions") and row:
+            # the stored planner rows do not keep the seven planner assumptions: state them again from the row
+            p["assumptions"] = asm.plan_assumptions({**row, "target": p.get("target")})
+    group["index"] = 0
+    return {"groups": [group], "plan_id": doc.get("id"), "target_repository": doc.get("target_repository")}
 
 
 def _report_group(report: Dict[str, Any], index: int) -> Dict[str, Any]:
@@ -576,7 +610,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--plan", required=True,
                     help="the plan: `torana remediation-plan <ID> get --format json` (plan id, fingerprint and the "
                          "planner group come from it), or remediation_plan.py --json output")
-    ap.add_argument("--group", type=int, default=0)
+    ap.add_argument("--group", type=int, default=0, help="planner output only: the group (a plan record is one group)")
     ap.add_argument("--report", required=True, help="the apply report (--commit / --apply --json) of that group")
     ap.add_argument("--plan-id", default=None, help="default: the plan record's id")
     ap.add_argument("--fingerprint", default=None, help="default: the plan record's effective_fingerprint")
@@ -607,8 +641,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("ERROR: pass the plan RECORD (remediation-plan get --format json), or --plan-id and --fingerprint",
               file=sys.stderr)
         return 2
-    if isinstance(plan.get("planner_group"), dict):
-        plan = plan["planner_group"]
+    group_index = 0 if is_plan_record(plan) else a.group
+    try:
+        plan = plan_of(plan)
+    except Exception as exc:  # a record this script cannot turn into a group: say so, never a traceback
+        print(f"ERROR: cannot read the plan's group from {a.plan}: {exc}", file=sys.stderr)
+        return 2
     trees = dict(t.split("=", 1) for t in a.tree) or default_trees(a.report)
     with open(a.report, encoding="utf-8") as fh:
         report = json.load(fh)
@@ -617,8 +655,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         with open(a.api_diff_file, encoding="utf-8") as fh:
             d = json.load(fh)
         docs = d.get("api_diffs") if isinstance(d, dict) and "api_diffs" in d else (d if isinstance(d, list) else [d])
-    case = a.case or os.path.join(os.path.dirname(os.path.abspath(a.out)), f"vet-case-{a.group}-loop{a.loop}")
-    build_case(case, plan, a.group, report, trees, docs)
+    case = a.case or os.path.join(os.path.dirname(os.path.abspath(a.out)), f"vet-case-{group_index}-loop{a.loop}")
+    build_case(case, plan, group_index, report, trees, docs)
     env = None
     if a.clean_env:
         home = os.path.join(os.path.dirname(os.path.abspath(case)), f".home-{os.path.basename(case)}")

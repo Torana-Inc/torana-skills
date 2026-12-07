@@ -262,6 +262,13 @@ credential ever leaves the platform). An alert still closes only when its scanne
 "$TORANA" alerts reachability-queue --repository repo:github.com/acme/api --include-measured --as-findings > findings.json
 # (scan pack) remediation_plan.py → plan.json; remediation_apply.py --plan plan.json --apply --work W --json → probe.json
 "$TORANA" remediation-plans propose --plan plan.json --findings findings.json --probe probe.json
+#   A member whose alert was deleted or closed since the plan is LEFT OUT, not a failure: each item lists them in
+#   `dropped_members` ([{alert_id, why: deleted|closed}]) and the plan's history says `members_dropped`. Only an id
+#   the tenant never had is 422 `unknown_alert`; every member gone is 422 `no_live_members` (plan again).
+#   An approved plan with no PR whose members are ALL gone is retired (superseded) when the same edit is proposed
+#   again, so the new members get a fresh plan instead of being listed in `deferred_members`.
+"$TORANA" remediation-plans propose --plan plan.json --findings findings.json --probe probe.json \
+    --refresh-plan-id <PLAN_ID>     # re-proves that plan AND every live plan of its PR set (one per lock); repeatable
 "$TORANA" remediation-plans list --entry-alert-id <ALERT_ID>            # what the Inbox panel shows for an entry
 "$TORANA" remediation-plans list --target-repository repo:github.com/acme/deploy --state proposed
 "$TORANA" remediation-plan <PLAN_ID> get                                 # downgrades first; prints the fingerprint
@@ -419,6 +426,16 @@ all-merged print nothing.
 # ⚠️ Everything that must move together (the Atlas's stored set; `alert <ID> fix-scope` shows it):
 "$TORANA" remediation-plan <PLAN_ID> approve --fingerprint sha256:<hex> --accept-unverified-scope  # lever_scope_unverified
 "$TORANA" remediation-plan <PLAN_ID> approve --fingerprint sha256:<hex> --accept-build-patch       # build_patch_review
+# ⛔ A STALE PIN (`stale_pin`, G9): the plan edits a requirements file the IMAGE does not install (a pin or range
+#   developers or a script install, e.g. requirements.txt `>=1.74.7,<1.75.0` → `>=1.100.4,<2`, reached through
+#   requirements-dev.txt `-r requirements.txt`). Only a PERSON accepts it: the system never approves such a plan,
+#   whatever the tenant's setting. Once accepted the PR is an ordinary PR (not a draft).
+"$TORANA" remediation-plan <PLAN_ID> approve --fingerprint sha256:<hex> --accept-stale-pin         # stale_pin
+# ⛔ A BOUND LIFT (`upper_bound`, C2): the plan lifts an upper bound that kept out the fix (base-image/requirements.in
+#   `<1.0` → `>=1.3.1,<2.0`) and re-locks in the same PR; `get` quotes the reason the bound was written for. Only a
+#   PERSON accepts it: never the system, and a service token is refused (403 service_not_allowed). The PR says who
+#   lifted it. A lift across a major version usually also needs --accept-unknown-api-diff.
+"$TORANA" remediation-plan <PLAN_ID> approve --fingerprint sha256:<hex> --accept-bound-lift        # upper_bound
 # ⛔ CLASS 4 (the upgrade needs a CODE change). These two acknowledgements DO NOT un-draft the PR —
 #   every other --accept-* lets a PR open ready for review, these two do not, because what they
 #   acknowledge is that part of the change still needs a human. The server keeps the PR a draft
@@ -441,6 +458,9 @@ all-merged print nothing.
 "$TORANA" integrations github-app ci-scan-pulls [--repository repo:github.com/o/r] [--state failed]   # CI scans Torana pulled from Actions (EM S-07b)
 "$TORANA" integrations github-app ci-scan-pulls run --repository o/r   # pull now: exit 9 = pulled < 1 min ago (busy), 6 = cannot pull, with why
 "$TORANA" remediation-plan <PLAN_ID> pr-text [--probe probe.json]        # title, body, branch, draft, commit_message
+#   --probe = THIS run's report (the --commit run's probe-report.json): gates 1–3 → Evidence (+ "After this change"
+#   lines from its diff), gates 4–5 → "What we ran". An older platform refuses the gates (422): printed as a WARNING,
+#   and the text comes from the stored plan as before.
 "$TORANA" remediation-plan <PLAN_ID> reserve-pr --probe probe.json --base-sha <40-hex>   # BEFORE pushing → claim_id
 "$TORANA" remediation-plan <PLAN_ID> verify-branch --probe probe.json --base-sha <40-hex> [--claim-id C]  # AFTER push, BEFORE gh pr create
 "$TORANA" remediation-plan <PLAN_ID> record-pr --probe probe.json --base-sha <40-hex> [--pr-number 412] [--claim-id C]
@@ -464,8 +484,11 @@ Torana's check:  draft — we could not compare the two versions' APIs
 AI review:       refuse — app/x.py calls the 1.x client  (claude-opus-5-5, $0.31)
          app/x.py:9 — client.fetch()
          disagrees with code on: api_check
-Overall:         refuse  (the stricter of the two above; no AI review counts as a draft)
+Overall:         refuse  (the stricter of the two above: the AI review says refuse)
 ```
+
+The words after `Overall:` name the side that set it: `Torana's check says draft` (a confirm review beside a
+code draft), `the AI review says …`, `both say …`, or `no current AI review, which counts as a draft`.
 
 ⛔ **No machine code reaches the reader bare (A-11).** `api_diff_unknown`, `lever_scope_unverified`,
 `origin_unknown` and `version_undecidable` are printed as sentences. If you see a bare code with
@@ -543,6 +566,9 @@ EOF
 "$TORANA" remediation <REMEDIATION_ID> link-pr --pr-url https://github.com/o/r/pull/1
 "$TORANA" remediation <REMEDIATION_ID> refresh                           # "Check GitHub now": state AND CI, once
 "$TORANA" remediations reconcile                                         # this tenant's sweep, CI included
+#   The sweep also asks GitHub about a plan's PR that has NO remediation row (every member alert was deleted
+#   before record-pr): a merge completes the plan, a close refuses it. Counts: `plans_claimed`, `plans_changed`,
+#   `plans_errors` beside the row counts; an unreadable PR is kept in the plan's `pr_reconcile_error`.
 "$TORANA" remediation <REMEDIATION_ID> set-state --state merged \
     --merged-at 2026-10-22T02:10:06Z --merged-sha <40-hex>               # record WHEN THE PROVIDER merged it
 ```

@@ -1,5 +1,12 @@
 # Torana Security Scan Action — changelog
 
+## 2026-12-07 — plugin 0.11.0: dependency findings under test fixtures are left out
+
+**Changed:** the scan (torana-scan 2.11.0) no longer reports SCA findings for manifests and lock files under
+test-fixture paths (for example `tests/fixtures/**`). They are listed in the SARIF run's `coverage.excluded`
+instead, so a full scan on the default branch retires the ones an earlier release reported. If you pinned an
+earlier SHA, your scans keep re-opening those findings: move the pin to this release or later.
+
 ## 2026-11-06 — plugin 0.10.0: results Torana can pull, and runs in order
 
 **New:** the Action saves the SARIF and a small scan-meta file (`torana-scan-meta.json`: which commit, which run,
