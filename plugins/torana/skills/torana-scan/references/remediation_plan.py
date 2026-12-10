@@ -714,6 +714,198 @@ def npm_parents_admit(packages: Dict[str, Dict[str, Any]], pkg: str, target: str
     return out
 
 
+def _npm_judgeable_spec(spec: Any) -> bool:
+    """A plain semver range the policy can judge. ⛔ An alias (`npm:x@^1`), a URL, a git or `file:`/`link:`/
+    `workspace:` spec, or a GitHub `owner/repo` shorthand names something other than a registry version range:
+    `policy.admits` would read `npm:foo@^1` as a range and call every copy unsatisfied."""
+    return isinstance(spec, str) and ":" not in spec and "/" not in spec
+
+
+def npm_unsatisfied_edges(packages: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """G22: every dependency edge in a v2/v3 package-lock whose DECLARED range the copy npm's node resolution gives
+    the dependent does not satisfy. `{parent, parent_version, path, kind, dependency, range, installed, at}`;
+    `installed` None = a required dependency the lock does not hold at all.
+
+    ⛔ THE DECLARED RANGE, NOT THE OVERRIDDEN ONE. An `overrides` pin makes `npm ls` accept the edge, but the
+    dependent still runs on a version its author never accepted (engine.io 6.6.13 declares ws `^8.23.0`; the
+    lock's override kept ws 8.21.0). That is the defect this exists to catch, so an override never excuses an edge.
+    ⚠️ Undecidable is not unsatisfied: a spec the policy cannot judge (`latest`, an alias, a URL) is skipped, as is
+    a missing optional or peer dependency, and a linked (workspace) target."""
+    out: List[Dict[str, Any]] = []
+    for path in sorted(packages):
+        ent = packages[path]
+        if not isinstance(ent, dict) or ent.get("link"):
+            continue
+        kinds = _NPM_DEP_KINDS + (("devDependencies",) if path == "" else ())
+        optional_peers = {k for k, v in (ent.get("peerDependenciesMeta") or {}).items()
+                          if isinstance(v, dict) and v.get("optional")}
+        for kind in kinds:
+            for dep, spec in sorted((ent.get(kind) or {}).items()):
+                if not _npm_judgeable_spec(spec) or (kind == "peerDependencies" and dep in optional_peers):
+                    continue
+                where = _npm_resolve(packages, path, dep)
+                got = packages.get(where) if where else None
+                if isinstance(got, dict) and got.get("link"):
+                    continue
+                ver = str(got["version"]) if isinstance(got, dict) and got.get("version") else None
+                if ver is None:
+                    if kind not in ("dependencies", "devDependencies"):
+                        continue
+                elif policy.admits("npm", spec, ver) is not False:
+                    continue
+                out.append({"parent": npm_copy_name(path) if path else "(the project)",
+                            "parent_version": ent.get("version"), "path": path, "kind": kind, "dependency": dep,
+                            "range": spec, "installed": ver, "at": where})
+    return out
+
+
+def npm_edge_key(e: Dict[str, Any]) -> Tuple[Any, ...]:
+    """What makes two unsatisfied edges THE SAME edge across two locks: the parent package AT ITS VERSION, the
+    dependency, its declared range and the version it gets. ⛔ Not the lock path: a hoist moves a path without
+    changing the edge. Any other difference (the parent moved, its range changed, the copy it gets changed) is a
+    different edge, so a pre-existing invalid edge never excuses a new one (engine.io 6.6.8 `~8.20.1` vs 6.6.13
+    `^8.23.0`, both on ws 8.21.0)."""
+    return (e["parent"], e.get("parent_version"), e["kind"], e["dependency"], e["range"], e.get("installed"))
+
+
+def npm_edge_words(e: Dict[str, Any]) -> str:
+    parent = e["parent"] + (f" {e['parent_version']}" if e.get("parent_version") else "")
+    got = f"the lock gives {e['installed']}" if e.get("installed") else "the lock does not hold it"
+    return f"{parent} → {e['dependency']} `{e['range']}` ({e['kind']}): {got}"
+
+
+def _override_pin(overrides: Any, dep: str, chain: Tuple[str, ...] = ()) -> Optional[Tuple[str, str]]:
+    """`(key path, value)` of an `overrides` entry that pins `dep` (plain `dep`, line-scoped `dep@…`, or nested
+    under a parent's map), or None."""
+    if not isinstance(overrides, dict):
+        return None
+    for k, v in overrides.items():
+        name = k[1:].split("@", 1)[0] if k.startswith("@") else k.split("@", 1)[0]
+        name = ("@" + name) if k.startswith("@") else name
+        if name == dep and isinstance(v, str):
+            return (".".join(chain + (k,)), v)
+        if name == dep and isinstance(v, dict) and isinstance(v.get("."), str):
+            return (".".join(chain + (k, ".")), v["."])
+        if isinstance(v, dict):
+            hit = _override_pin(v, dep, chain + (k,))
+            if hit:
+                return hit
+    return None
+
+
+def _index_dependencies(pkg: str, version: str) -> Optional[Dict[str, Any]]:
+    """`{dependencies, peerDependencies, peerDependenciesMeta}` the npm registry records for THAT version, or None
+    when the registry could not be asked."""
+    doc = _http_json(NPM_VERSION_URL.format(pkg=pkg.replace("/", "%2F"), ver=version))
+    if doc is None:
+        return None
+    return {k: doc.get(k) if isinstance(doc.get(k), dict) else {}
+            for k in ("dependencies", "peerDependencies", "peerDependenciesMeta")}
+
+
+def dependency_floor_pass(rows: List[Dict[str, Any]], roots: List[Root], mode: str,
+                          metadata: Optional[List[Dict[str, Any]]] = None, ask=None) -> None:
+    """G22: does the npm TARGET need a newer dependency than the lock can give it? Read before any resolve.
+
+    ⛔ WHAT IT GUARDS. engine.io 6.6.13 declares ws `^8.23.0`; a measured Angular app's `overrides.ws` pins 8.21.0, so npm
+    kept 8.21.0 and the fix's tree was invalid. Gates 1-3 and the whole suite passed; only the AI review caught it.
+    Per required dependency of the target (registry metadata, or `metadata` records carrying `dependencies`):
+      - the copy the lock gives the package admits the range, or the lock has none → nothing to do;
+      - it does not, and NOTHING pins it → npm moves it in the resolve; gate 1's tree check confirms;
+      - it does not, and an `overrides` entry pins it → npm keeps the pin. When another row of THIS plan moves that
+        dependency to a version the range admits, the two move together (said in the evidence); otherwise the row
+        is DECLINED `dependency_pinned` (class 5) with the dependency to move first. ⚠️ The planner never moves an
+        unapproved package on its own: a dependency nobody asked to fix is a person's decision.
+    `mode` off → nothing (a library call asks no network). Unmeasured is never a refusal."""
+    if mode == RUNTIME_FLOOR_OFF:
+        return
+    fetch = ask or _index_dependencies
+    by_label = {r.label: r for r in roots}
+    primary = next((r for r in roots if r.primary), None)
+    planned = {r["package"]: r for r in rows if r.get("ecosystem") == "npm" and r.get("target")
+               and r.get("verdict") in (CLASS_LOCK, CLASS_DECLARATION)}
+
+    def meta(pkg: str, version: str) -> Optional[Dict[str, Any]]:
+        if metadata is None:
+            return fetch(pkg, version)
+        hit = next((m for m in metadata if _eco(m.get("ecosystem") or "") == "npm"
+                    and (m.get("package") or "") == pkg and same_version("npm", str(m.get("version") or ""), version)
+                    and isinstance(m.get("dependencies"), dict)), None)
+        return None if hit is None else {k: hit.get(k) or {} for k in
+                                         ("dependencies", "peerDependencies", "peerDependenciesMeta")}
+
+    for row in rows:
+        if row.get("ecosystem") != "npm" or row.get("verdict") not in (CLASS_LOCK, CLASS_DECLARATION) \
+                or row.get("removal") or not row.get("target"):
+            continue
+        res = row.get("resolve") or {}
+        root = by_label.get(res.get("repo")) or primary
+        if root is None or res.get("lock_format") != "npm" or not res.get("file"):
+            continue
+        packages = npm_lock_packages(os.path.join(root.path, res["file"]))
+        if packages is None:
+            continue
+        pkg, target = row["package"], row["target"]
+        tm = meta(pkg, target)
+        if tm is None:
+            row["dependency_floor"] = {"basis": "unknown",
+                                       "claim": f"what {pkg} {target} needs of its dependencies was not measured"}
+            continue
+        try:
+            with open(os.path.join(root.path, os.path.dirname(res["file"]), "package.json"), encoding="utf-8") as fh:
+                overrides = (json.load(fh) or {}).get("overrides")
+        except (OSError, ValueError, AttributeError):
+            overrides = None
+        copies = list(npm_copies(packages, pkg)) or [f"node_modules/{pkg}"]
+        if row.get("nested_copies"):
+            chains = {tuple(c.get("nested_under") or ()) for c in row["nested_copies"]}
+            copies = [p for p in copies if tuple(_chain_of(p)[:-1]) in chains] or copies
+        optional = {k for k, v in (tm.get("peerDependenciesMeta") or {}).items()
+                    if isinstance(v, dict) and v.get("optional")}
+        needs = [("dependencies", d, s) for d, s in sorted((tm.get("dependencies") or {}).items())] + [
+            ("peerDependencies", d, s) for d, s in sorted((tm.get("peerDependencies") or {}).items())
+            if d not in optional]
+        short, together, moves = [], [], []
+        for kind, dep, spec in needs:
+            if not _npm_judgeable_spec(spec):
+                continue
+            for path in copies:
+                where = _npm_resolve(packages, path, dep)
+                ver = (packages.get(where) or {}).get("version") if where else None
+                if not ver or policy.admits("npm", spec, str(ver)) is not False:
+                    continue
+                pin = _override_pin(overrides, dep)
+                other = planned.get(dep)
+                if pin is None:
+                    moves.append(f"{pkg} {target} needs {dep} `{spec}`; the lock's {dep} {ver} is pinned by nothing, "
+                                 f"so npm moves it in the resolve (gate 1 checks the whole tree)")
+                elif other is not None and policy.admits("npm", spec, other["target"]) is True:
+                    together.append(f"{pkg} {target} needs {dep} `{spec}`; this plan also moves {dep} "
+                                    f"{ver} → {other['target']}, which admits it")
+                else:
+                    short.append({"dependency": dep, "range": spec, "kind": kind, "installed": str(ver),
+                                  "pinned_by": f"overrides.{pin[0]}", "pin": pin[1]})
+                break
+        if short:
+            words = "; ".join(f"{pkg} {target} needs {s['dependency']} `{s['range']}`, but the lock gives it "
+                              f"{s['installed']}, pinned by package.json `{s['pinned_by']}` = {s['pin']}" for s in short)
+            first = short[0]["dependency"]
+            row["dependency_floor"] = {"basis": "measured", "admits": False, "short": short, "claim": words}
+            declined = _declined(row, (
+                f"{words}. npm keeps an override, so this fix alone would leave {pkg} on a {first} it does not "
+                f"accept (an invalid tree). Move {first} first (its own fix, or its override to a version the range "
+                f"admits), then re-plan {pkg} (class 5, read before any resolve)"),
+                (row.get("evidence") or []) + [words], "dependency_pinned")
+            row.clear()
+            row.update(declined)
+            continue
+        row["dependency_floor"] = {"basis": "measured", "admits": True,
+                                   "claim": "; ".join(together + moves) or
+                                   f"every dependency range of {pkg} {target} admits the copy the lock gives it"}
+        if together or moves:
+            row["evidence"] = (row.get("evidence") or []) + together + moves
+
+
 def parents_admit_pass(rows: List[Dict[str, Any]], roots: List[Root]) -> None:
     """Spec § 5 keys `parents_admit` and `override_forced`, for every planned npm transitive (the override path), and
     the evidence sentence that replaces "the resolver proves its parents admit the fix".
@@ -3556,6 +3748,8 @@ def _plan(repo_arg: str, with_roots: List[str], findings: List[Dict[str, Any]], 
     # ⭐ BEFORE everything that can resolve (lock check, gate 1): a floor the project cannot meet is class 5 now.
     runtime_floor_pass(rows, roots, runtime_floor_mode, package_metadata,
                        diffs=list(diffs or []) + [v["document"] for v in api_diff_views or [] if v.get("document")])
+    # ⭐ G22, same switch and same metadata file: a target needing a dependency an override pins is class 5 now.
+    dependency_floor_pass(rows, roots, runtime_floor_mode, package_metadata)
     parents_admit_pass(rows, roots)
     lines_pass(rows, roots, target_line_mode, advisories)
     falls_out(rows, roots)
@@ -3661,7 +3855,8 @@ def main() -> int:
     ap.add_argument("--package-metadata-file", metavar="FILE",
                     help="a JSON array of {ecosystem, package, version, requires_python | engines_node} that answers "
                          "--runtime-floor instead of asking the package index (offline runs); a version it does not "
-                         "list is unmeasured")
+                         "list is unmeasured; an npm record carrying `dependencies` (and `peerDependencies`) also "
+                         "answers the dependency floor (G22)")
     ap.add_argument("--json", dest="as_json", action="store_true", help="only JSON on stdout")
     a = ap.parse_args()
     advisories = None

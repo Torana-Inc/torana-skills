@@ -30,6 +30,7 @@ wrong way returns plenty of rows and answers the wrong question.
 ```bash
 "$TORANA" datalake supply --help                 # the reference standard for CLI help — read it
 "$TORANA" datalake supply integrations           # what can I ask about?
+# prints "Fields only your connected integrations provide: N" (JSON: `sole_among_connected_total`)
 "$TORANA" datalake supply columns --scope platform   # what columns exist, and are they lit?
 "$TORANA" datalake supply verdicts               # what does each answer MEAN, and who fixes it?
 "$TORANA" datalake supply column vulnerabilities.cvss4_base_score

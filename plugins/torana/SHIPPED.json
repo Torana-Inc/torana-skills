@@ -1,8 +1,8 @@
 {
   "plugin": "torana",
-  "plugin_version": "0.11.0",
-  "built_at": "2026-12-07T12:55:30Z",
-  "pantheon_cli_commit": "e5038f03",
+  "plugin_version": "0.12.0",
+  "built_at": "2026-12-10T13:50:35Z",
+  "pantheon_cli_commit": "5eade654 (dirty)",
   "pantheon_shared_commit": "30d1def",
   "wheels": {
     "torana_cli": "torana_cli-0.1.3-py3-none-any.whl",

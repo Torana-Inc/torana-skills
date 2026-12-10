@@ -15,8 +15,8 @@ description: >
   profile) that drops into the `vulnerabilities` / `repositories` sink tables
   under a source-neutral repository id.
 metadata:
-  version: "2.11.0"
-  last_updated: "2026-12-07"
+  version: "2.11.1"
+  last_updated: "2026-12-10"
   platform_version_tested: "2026.1"
 ---
 
@@ -768,6 +768,17 @@ the project's decision, never the fix's. Each class-2/3 row carries `runtime_flo
 project_declares, admits, basis}`; `admits: "unknown"` (a side undeclared, the index unreachable) is recorded and
 never a refusal. Offline: `--package-metadata-file`; off: `--runtime-floor off`.
 
+⛔ **`decline: "dependency_pinned"` (npm): the target needs a newer dependency than an `overrides` pin allows.**
+The target's own `dependencies` / required `peerDependencies` (registry metadata, or a `--package-metadata-file`
+record carrying `dependencies`) are judged against the copy the lock gives it; when one does not admit it and a
+package.json `overrides` entry pins it, npm keeps the pin and the tree would be invalid. Example `why`: "engine.io
+6.6.13 needs ws `^8.23.0`, but the lock gives it 8.21.0, pinned by package.json `overrides.ws` = 8.21.0 … Move ws
+first". ⚠️ Relay it: fix that dependency first (its own alert), then re-plan. When the same plan also moves the
+dependency to an admitted version, the two move together and nothing is declined; an unpinned dependency is left to
+npm. The applier's **gate 1 tree check** (`gate_1_tree`, status `failed_gate_1_tree`) refuses any change that leaves
+a dependency edge unsatisfied that the base lock did not already have; edges already invalid in the base are listed
+as `pre_existing` and never block.
+
 ⭐ Such a row carries a **`brief`**, and you should relay it rather than only the one-line reason:
 `blocking` (the file, line and text in the way), `stated_reason` (the comment the author left directly above
 that line, quoted from the commit the plan was built on — usually the fastest way to see what judgement is
@@ -935,6 +946,12 @@ no-fix dependency is switched off for now (`REMOVALS_ENABLED`).
 
 ## Changelog
 
+- **v2.11.1 (2026-12-10)** — **An npm fix must leave a valid dependency tree (FIXPR_WORKFLOW_E2E.md G22).** The
+  applier's gate 1 gains a tree check (`gate_1_tree`): every declared dependency/peer range in the resulting
+  package-lock must admit the copy npm's nesting gives it; an edge the change introduces or worsens fails the group
+  `failed_gate_1_tree`, an edge already unsatisfied in the base lock is reported `pre_existing`, and the plan's own
+  forced override is `forced_by_plan`. The planner declines a target whose dependency an `overrides` pin holds below
+  its range (`dependency_pinned`), unless the same plan moves that dependency.
 - **v2.10.4 (2026-12-07)** — **Plan pointers name the repository, not the checkout folder (FIXPR_WORKFLOW_E2E.md
   F14).** Evidence `file:line` pointers read `<repository>/<file>:<line>` (the `origin` remote's name, plus the
   tree's path inside it), so a PR body no longer says `p2-fe-fasturi/package-lock.json:9276`; the folder is used
