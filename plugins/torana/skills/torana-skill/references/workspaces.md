@@ -57,6 +57,8 @@ WS_ID=$("$TORANA" workspaces list --search "<name>" --state active --json --raw 
 "$TORANA" workspaces list --all --format json
 ```
 
+Each JSON row carries `run_state` (is the app doing anything) and, for an app installed from a bundle, `source_bundle_id`, `source_bundle_version` and `source_bundle_name` (the bundle's display name, e.g. "Exposure Posture & Remediation"; absent when the bundle is unknown). The table's BUNDLE column stays `<bundle_id>@<version>`.
+
 ### Get workspace details
 
 ```bash

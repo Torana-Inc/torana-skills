@@ -1087,9 +1087,11 @@ def _vet_reason_of(vet_path: Optional[str]) -> str:
 
 def post_vet(plan_id: str, vet_path: Optional[str]) -> Tuple[str, str]:
     """Store the review on the plan in DF (`torana remediation-plan <id> vet --file`), BEFORE pr-text so the PR text
-    carries it. → ("stored" | "stale" | "skipped" | "failed", detail).
+    carries it. → ("stored" | "kept" | "stale" | "skipped" | "failed", detail).
 
     `stale` (exit 1, `vet_stale`): the plan moved since the review; re-review (counts toward the two loops).
+    `kept` (exit 1, `vet_kept_stricter`, G21): a stricter review of this version is stored and stands; the run goes
+    on under it (a person clears a draft with `vet-accept`, a refuse with `vet-overrule`).
     `failed`: an older server or CLI without the route, or a 403. The run CONTINUES: DF then drafts the PR as
     unvetted, which is the safe direction, and the output says so."""
     if not vet_path:
@@ -1097,6 +1099,10 @@ def post_vet(plan_id: str, vet_path: Optional[str]) -> Tuple[str, str]:
     rc, _, err = torana(["remediation-plan", plan_id, "vet", "--file", vet_path, "--format", "json"])
     if rc == 0:
         return "stored", ""
+    if rc == 1 and "vet_kept_stricter" in (err or ""):
+        # G21: a stricter review of this exact version is already stored and stands (a re-review never loosens
+        # it). Not a failure of the POST: the platform holds a review, the stricter one.
+        return "kept", (err or "").strip()[-300:]
     if rc == 1 and "stale" in (err or "").lower():
         return "stale", (err or "").strip()[-300:]
     return "failed", f"exit {rc}: {(err or '').strip()[-300:]}"
@@ -1119,6 +1125,9 @@ def store_review(rec: Dict[str, Any], vet_path: Optional[str], overrule: Optiona
                 "re-run vet_case.py on this run's report (it counts toward the two review loops), "
                 "then rerun with the new --vet; nothing was pushed")
     verdict = _vet_verdict_of(vet_path) if vet_path else None
+    if vet_state == "kept":
+        log(f"NOTE: a stricter AI review of this plan version is already recorded and stands ({vet_detail}); "
+            "this review was not stored")
     if vet_state == "failed":
         if verdict == "refuse":
             return ("refused_by_review", 2, f"the AI review refused this fix: {_vet_reason_of(vet_path) or '?'} — "
@@ -1637,6 +1646,41 @@ def gate_blast_radius(before: Dict[str, str], after: Dict[str, str], rows: List[
                       **({"nested_under": list(chain)} if chain else {}),
                       **({"downgrade": True} if down else {})})
     return {"ok": True, "moved": moved, "downgrades": [m for m in moved if m.get("downgrade")]}
+
+
+def gate_tree(before_lock: str, after_lock: str, rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """G22, gate 1's tree check (npm): after the change, every dependency edge in the lock must be satisfied — each
+    package's declared dependency or peer range, resolved by npm's nesting rules, admits the copy it gets
+    (`rp.npm_unsatisfied_edges`). None when either lock is not a v2/v3 package-lock (nothing to judge).
+
+    ⛔ JUDGED AGAINST THE BASE LOCK. An edge already unsatisfied there is REPORTED (`pre_existing`) and never fails:
+    a measured Angular app's socket.io-adapter wanted ws `~8.20.1` while its lock held 8.21.0 before any fix, and refusing it
+    would block every fix to that tree. An edge the change introduces, or one it makes worse (another range, another
+    copy), fails. ⚠️ MEASURED (G22): engine.io 6.6.8 → 6.6.13 moved its ws range to `^8.23.0` while
+    `overrides.ws` kept 8.21.0; gates 1-3 said "nothing moved", `npm ci` and 2462 tests passed, and only the AI
+    review saw the invalid tree.
+    ⭐ ONE STATED EXCEPTION: a planned package forced past a parent's range by THIS plan's own override, at the
+    plan's target. That move is measured and worded before approval (`parents_admit`, B55) and refused across a
+    major (`forced_across_major`); it is listed as `forced_by_plan`, not failed."""
+    base, now = rp.npm_lock_packages(before_lock), rp.npm_lock_packages(after_lock)
+    if base is None or now is None:
+        return None
+    had = {rp.npm_edge_key(e) for e in rp.npm_unsatisfied_edges(base)}
+    targets = {r["package"]: r.get("target") for r in rows if r.get("target") and not r.get("removal")}
+    new, forced, pre = [], [], []
+    for e in rp.npm_unsatisfied_edges(now):
+        if rp.npm_edge_key(e) in had:
+            pre.append(e)
+        elif e.get("installed") and targets.get(e["dependency"]) and \
+                rp.same_version("npm", str(targets[e["dependency"]]), str(e["installed"])):
+            forced.append(e)
+        else:
+            new.append(e)
+    out: Dict[str, Any] = {"ok": not new, "unsatisfied": new, "forced_by_plan": forced, "pre_existing": pre}
+    if new:
+        out["why"] = ("the change leaves an invalid dependency tree: " + "; ".join(rp.npm_edge_words(e) for e in new)
+                      + ". Move the dependency with the fix (or plan its own fix first), then re-plan")
+    return out
 
 
 def link_on_path(root: str, rel: str) -> Optional[str]:
@@ -2230,7 +2274,7 @@ def run_group(plan: Dict[str, Any], work: Dict[str, Any], apply: bool, work_dir:
         report.update(status="refused", why=str(exc))
         return report
 
-    runs, gates1, gates2 = [], [], []
+    runs, gates1, gates2, trees = [], [], [], []
     for lk in locks:
         key, name = (lk["repo"], lk["file"]), f"{lk['repo']}/{lk['file']}"
         mine = [r for r in rows if _on(lk, r)]
@@ -2271,12 +2315,19 @@ def run_group(plan: Dict[str, Any], work: Dict[str, Any], apply: bool, work_dir:
                                                     requirement_ranges(scope[lk["repo"]], copies[lk["repo"]], lk,
                                                                        mine))})
         eco = "npm" if lk["lock_format"] == "npm" else "pypi"
+        if eco == "npm":
+            tree = gate_tree(os.path.join(scope[lk["repo"]], lk["file"]),
+                             os.path.join(copies[lk["repo"]], lk["file"]), mine)
+            if tree is not None:
+                trees.append({"lock": name, **tree})
         gates2.append({"lock": name, **gate_blast_radius(before[key], after, mine, eco)})
         co_mover_api_diffs(gates2[-1], copies[lk["repo"]], lk["file"], eco,
                        scope.get(plan.get("repo") or ""), cache, CO_MOVER_API_DIFFS)
     report["resolver"] = runs
     report["gate_1_resolve"] = gates1
     report["gate_2_blast_radius"] = gates2
+    if trees:
+        report["gate_1_tree"] = trees
     # ⭐ THE CODEMOD RUNS HERE: after gate 2 (the bump is applied and its blast radius known) and
     # BEFORE gate 3, because the lane guard must see the rewritten source files as allowed. Running it
     # after gate 3 would have the lane refuse the very files the codemod just wrote.
@@ -2368,8 +2419,13 @@ def run_group(plan: Dict[str, Any], work: Dict[str, Any], apply: bool, work_dir:
     unavailable = [g for g in gates1 if g.get("declined")]
     failed = next((n for n, g in (("1", [x for x in gates1 if not x.get("declined")]),
                                   ("3", [report["gate_3_lane"]])) if not all(x["ok"] for x in g)), None)
+    bad_trees = [t for t in trees if not t["ok"]]
     if failed:
         report["status"] = f"failed_gate_{failed}"
+    elif bad_trees:
+        # ⛔ G22: an invalid tree never opens a PR. Its own status, NOT `failed_gate_1`: that one sends the group to
+        # `_fallback`, which would retry lower fix versions as if the resolver had refused the bump.
+        report.update(status="failed_gate_1_tree", why="; ".join(f"{t['lock']}: {t['why']}" for t in bad_trees))
     elif unavailable:
         report.update(status="declined", decline=unavailable[0]["declined"],
                       why="; ".join(f"{g['lock']}: {g['why']}" for g in unavailable))
@@ -3311,6 +3367,11 @@ def run_commit(a: argparse.Namespace) -> int:
     if rec.get("state") not in GO_STATES:
         return done("refused", 2, f"the plan is {rec.get('state')}; only an approved plan becomes a PR",
                     "a tenant admin approves it in Torana (or the system does, when plan approval is off)")
+    if rec.get("pr_state") == "opening" and not rec.get("pr_url"):
+        # ⛔ G18 (2026-12-10): a live reservation, NOT a PR. A reserve-pr whose reply was lost (a 504) still holds the
+        # slot on the server, and this run never got its claim id to release it. It frees itself after 15 min.
+        return done("busy", 4, "another run (or an earlier attempt whose reply was lost) holds this plan's PR slot; "
+                    "no PR exists yet", "rerun this command after the reservation expires (15 min after it was taken)")
     if rec.get("pr_state", "none") not in ("none", "opening_stale"):
         return done("refused", 2, f"the plan already has a PR ({rec.get('pr_state')}) {rec.get('pr_url') or ''}".strip(),
                     "nothing to do: review that PR")
@@ -4065,6 +4126,10 @@ def main() -> int:
             for g in r.get("gate_1_resolve") or []:
                 print(f"    gate 1 {g['lock']}: {'ok' if g['ok'] else g.get('declined') or 'FAIL'} "
                       f"{landed_words(g.get('landed'))}")
+            for g in r.get("gate_1_tree") or []:
+                print(f"    gate 1 tree {g['lock']}: {'ok' if g['ok'] else 'FAIL'}"
+                      f" ({len(g['pre_existing'])} edge(s) already unsatisfied in the base lock)"
+                      + "".join(f"\n        ✗ {rp.npm_edge_words(e)}" for e in g["unsatisfied"]))
             for g in r.get("gate_2_blast_radius") or []:
                 print(f"    gate 2 {g['lock']}: {len(g['moved'])} other package(s) moved"
                       + "".join(f"\n        {m['package']} {m['from']}→{m['to']}"

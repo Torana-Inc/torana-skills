@@ -34,6 +34,19 @@ what you compose will drift from what the user is looking at.
 "$TORANA" alerts cwe CWE-89 --workspace-id <APP_ID>                     # a weakness across the app
 ```
 
+**What Torana did over a window** (the Status page's Outcomes tab, same numbers): items closed and how, findings its
+fixes cleared, fix PRs merged, and what is blocked or stalled now. Any tenant user with `alert:read`.
+
+```bash
+"$TORANA" alerts outcomes --workspace-id <APP_ID>                          # last 7 days: summary, then every item
+"$TORANA" alerts outcomes --workspace-id <APP_ID> --window 30d --outcome blocked
+"$TORANA" alerts outcomes --workspace-id <APP_ID> --from 2026-11-01 --to 2026-11-30 --format json
+```
+
+`stalled` = fix merged, item still open, newest merge older than the server's threshold (`stalled_after_days`, 7 by
+default): quote it, never call an item stalled yourself. "Cleared" counts findings no longer open in items whose fix
+merged, so a 97 % fixed item is not a failure. For one item's full story use `alert <ITEM_ID> view --section history`.
+
 Active is the default box. A closed-only filter (`--status resolved|closed`, `--why`, `--reason`) lists every box,
 and `--box all` names both. The line above the count states the list's order and how ties are broken: quote it, never
 describe the order yourself. The default is priority; `--sort latest_change` lists the latest change first.
@@ -151,7 +164,7 @@ measured. A finding is ranked unless it is proven not running, not in the runnin
 | Question | Command |
 |---|---|
 | What is in my Inbox, and how much? | `"$TORANA" alerts boxes --workspace-id <APP_ID>` then `"$TORANA" alerts list --workspace-id <APP_ID> --box active` |
-| What does each app's card on Your Apps say? (open count, actions or fixes, the first four items) | `"$TORANA" alerts app-cards --workspace-id <APP_ID> [--workspace-id <APP_ID_2> …]`: one row per app, counts over ALL of its entries (never capped at a page). JSON: `items[]` with `open_count`, `total_count`, `grouped`, `item_count`, `members_behind`, `items[]` (kind, title, detail, count). Any tenant user with `alert:read` |
+| What does each app's card on Your Apps say? (open count, actions or fixes, the first four items) | `"$TORANA" alerts app-cards` (every app of your tenant that has alerts; an app with none gets no row) or `--workspace-id <APP_ID> [--workspace-id <APP_ID_2> …]` (at most 100, more exits 6): one row per app, counts over ALL of its entries (never capped at a page). JSON: `items[]` with `open_count`, `total_count`, `grouped`, `item_count`, `members_behind`, `items[]` (kind, title, detail, count). Any tenant user with `alert:read` |
 | What is this item? Its CVEs, CWEs, the code in GitHub | `"$TORANA" alert <ITEM_ID> view --section about`. On an ENTRY it is the platform's summary, one sentence per slot in a fixed order, a slot with nothing to say left out: what one change does and how many findings it clears (the Clears card's own numbers: open, since when, already closed), how many vulnerabilities it covers (CVEs and advisories) across how many installed versions, where (images, services, internet-facing services, repositories), the most urgent CVE (CISA KEV, then EPSS, then CVSS), the weakness types, and the sibling entry it does not cover (e.g. `Not covered: 7 vulnerabilities with no fix yet → Mitigate litellm`). A situation entry says only what it is, how many items and where. The detail is folded: `--all-reasons` prints one row per vulnerability, most urgent first (CVSS, EPSS, CISA KEV, how many findings carry it, weakness); a CVE's full text is `"$TORANA" alerts cve <CVE> --workspace-id <APP_ID>`. JSON: `sections.about.lines[]` (each with `slot`; `label` Covers / Where / Most urgent / Weakness types / Not covered), `sections.about.summary.slots` (the numbers behind each line), `sections.about.detail.table` (the rows). A single finding's About is unchanged: its description, CVE and CWE. |
 | How urgent is it, and why, in one line? | `"$TORANA" alert <ITEM_ID> view --section overview`: two lines, the first card on the screen. **Level** is Torana's priority, `<deadline class> · P<priority>` (e.g. `Critical · P5`), never the scanner's severity. **Reason** is the ranking's first reason for that level (e.g. `Exploited or likely to be exploited, and reachable from the internet`). Quote both as printed. The full ranking sentence and every reason are on `--section verdict --all-reasons`. JSON: `sections.overview.lines[]` (`label` Level / Reason, `value`) |
 | Who decided it, and why? | `"$TORANA" alert <ITEM_ID> view --section verdict` (add `--all-reasons` for every reason) |
