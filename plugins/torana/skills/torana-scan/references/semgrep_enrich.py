@@ -92,14 +92,14 @@ def _ruleset_prefixes(ruleset: Optional[str]) -> List[str]:
     derives the id as `<path with / -> .>.<the rule's own id>`; only a REGISTRY config
     (`--config auto`, `p/default`) yields the bare `python.flask.security…` form.
 
-    ⚠️ MEASURED CONSEQUENCE, Classie 2026-09-23. Pinning the ruleset (a fix for the
+    ⚠️ MEASURED CONSEQUENCE, one tenant 2026-09-23. Pinning the ruleset (a fix for the
     unpinned-ruleset and telemetry bugs) switched semgrep from the registry to a local
     file, so every rule id became 222 characters beginning
     `home.<user>..claude.plugins.cache.torana-skills.torana.0.3.1.…`. Three things broke
     at once, none of them loudly:
 
       * The server's SAST fingerprint hashes the ruleId, so EVERY finding was re-keyed.
-        classie-tenant-manager went 34 -> 68 rows at an UNCHANGED commit — the same
+        tenant-manager went 34 -> 68 rows at an UNCHANGED commit — the same
         findings under two identities, both Open.
       * The id embeds the plugin VERSION, so the next release would re-key them again.
       * It embeds the operator's HOME DIRECTORY — a machine-local path, and their Linux

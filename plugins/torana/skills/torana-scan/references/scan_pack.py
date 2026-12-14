@@ -442,7 +442,7 @@ def _run_engine(
                 # ⛔ The post-process needs the ruleset path to undo semgrep's
                 # file-derived rule ids (see semgrep_enrich._ruleset_prefixes). Without
                 # it every finding is re-keyed on the server and duplicates the existing
-                # row — measured on Classie, 34 -> 68 at an unchanged commit.
+                # row — measured on one tenant, 34 -> 68 at an unchanged commit.
                 + (["--ruleset", ruleset_path] if ruleset_path else []),
                 capture_output=True, text=True, timeout=300,
             )
@@ -612,7 +612,7 @@ def _scope_from_trivy_json(path: str) -> Optional[Dict[str, Any]]:
     ⛔ WHY THIS EXISTS. The server retires an SCA finding only when this scan declares that it
     examined the finding's file. Before this, a successful scan was taken as covering the
     whole repository: two CI jobs over different subprojects of one monorepo closed each
-    other's findings (measured on the Classie capture, 2026-09-28: one `trivy-fs` scan of
+    other's findings (measured on a customer capture, 2026-09-28: one `trivy-fs` scan of
     `eval/` retired all 8 findings of another scan of `core/` and `scripts/`).
 
     Trivy writes one `Results[]` entry per lock file or manifest it parsed, including files

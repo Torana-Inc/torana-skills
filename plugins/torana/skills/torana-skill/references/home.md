@@ -56,8 +56,8 @@ and Top priorities, and Top priorities (`needs-you`) is the list to act on.
 - "This app's Home does not have this card." means the app's page layout does not include it. That is not an error.
 - Under a line, `→` is the command that opens that line: an item's proof, a rule, an integration, a widget's rows.
   Run that command; do not build your own.
-- JSON is one report: `{run_id, app_id, status, trigger, generated_at, window{label, since_at, now_at}, features,
-  sections_version, changes, sections[]}`. A section is `{key, title, description, cli, lines[], notes[], empty,
+- JSON is one report: `{run_id, app_id, status, trigger, generated_at, proof_check, window{label, since_at, now_at},
+  features, sections_version, changes, sections[]}`. A section is `{key, title, description, cli, lines[], notes[], empty,
   unavailable, drawn}`; a line is `{kind, text, marker, indent, cites[], commands[], source, parts}`. `text` is
   the finished line. `parts` holds the same values by name (for example `parts.headline` on a `card` or `row`
   line). With `--section`, `sections` holds only those cards.
@@ -89,6 +89,14 @@ and Top priorities, and Top priorities (`needs-you`) is the list to act on.
 | `—` | Not known. ⛔ It is never zero. |
 | `N+` | At least N: the count hit a limit. |
 
+- **No data change since the proof.** The platform re-proves a page only when something it reads changed (a
+  relation its widgets read, or one of the app's alerts), and at least once a day. When it checked and found nothing
+  changed, the stamp reads `prepared 5h ago · no data change since, checked 12m ago` and `status` adds
+  `No data change since, checked 12m ago.` The page was NOT re-proved then: its proven time is still the stamp's.
+  `proof_check` in the JSON is `{state, proven_at, checked_at}`: `state` is `proven` (the page is its proof) or
+  `unchanged` (proven at `proven_at`, nothing changed as of `checked_at`). The same field set is on `status --json`
+  under `page.proof_check`. A time-driven figure (an overdue count) can move without a data change: it is corrected
+  by the daily proof.
 ## Is the page current? Refresh it
 
 ```bash
