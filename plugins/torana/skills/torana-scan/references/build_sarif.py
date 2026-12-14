@@ -102,7 +102,7 @@ def _occurrences(findings: List[Dict[str, Any]]) -> List[int]:
 # ⛔ NO SCORE COLUMN, and there used to be one (Critical 9.5, High 8.0, Medium 5.5, Low 3.0,
 # Info 0.0) written as `security-severity` whenever a finding had no real CVSS score. The
 # ingestor read it as a real score: 63 findings Trivy could not rate were stored as Medium
-# on Classie's images, and the number was copied into `cvss_base_score` as a CVSS score no
+# on one tenant's images, and the number was copied into `cvss_base_score` as a CVSS score no
 # scanner reported. The platform now takes severity from `scanner_severity` and the real
 # CVSS fields (severity/CVSS contract, release 2), so a finding with no real score simply
 # carries no `security-severity`.
@@ -408,7 +408,7 @@ def _stamp_fingerprints(run: Dict[str, Any]) -> None:
 
     ⚠️ Why this exists. `_enrich_run` gave a merged run provenance, a scan id and a
     scan_type, but never an identity — only findings built by `_result_from_finding`
-    (Claude review + OSV) were fingerprinted. Measured on classie_backend: osv 14/14
+    (Claude review + OSV) were fingerprinted. Measured on a customer backend: osv 14/14
     fingerprinted, trivy/semgrep 0. Key is the same as `_result_from_finding`'s SCA
     key — (ecosystem, package, version, CVE), tool- and path-neutral — so the same CVE
     on the same dependency version carries one id whether Trivy or OSV reported it.

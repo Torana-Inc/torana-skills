@@ -214,6 +214,26 @@ and the app shows both ("set by policy").
   response's note says so. An `account:` entry never reaches Kubernetes workloads.
 - `torana govern service|repo|datastore` writes the same entries.
 
+### Business context from tags (`govern tags`)
+
+A tenant states once how its tags say environment, owner, team, criticality, customer data, data sensitivity.
+Print the server's `state_text` lines verbatim; do not reword them.
+
+```
+torana govern tags census --source kubernetes --unmapped --format json   # --source: aws|kubernetes|gcp|crowdstrike|github
+torana govern tags propose --write --ratify        # no flags = list; --write stores them (proposed; --ratify = ratified)
+torana govern tags rules list
+torana govern tags rules set tier --field criticality --key example.com/tier --alias tier --map tier-1=critical --source aws --status ratified --reason R   # also --no-inherit
+torana govern tags rules set team --field team --prefix team. --verbatim      # --verbatim: owner/team only
+torana govern tags rules ratify tier --reason R        # or: rules reject tier
+torana govern tags rules remove tier
+```
+
+- Fields: environment, owner, team, criticality, customer_data, data_sensitivity. Only `ratified` rules apply.
+- Rules are policy entries of `business_context_tag_rules` (selector `rule:<id>`); writes need `policy:bind`.
+- A write applies at the next sync of each AWS, Kubernetes, GCP and CrowdStrike integration
+  (`torana integration <ID> sync run`), not at once.
+
 ## Traps
 
 ⚠️ **Graph data is per-TENANT.** An empty result may mean you are on the wrong tenant, not

@@ -2689,6 +2689,7 @@ def write_diff(originals: Dict[str, str], copies: Dict[str, str], changes: Dict[
 GO_STATES = ("approved", "overridden", "removal_chosen")
 EXIT_SCOPE_MISSING = 2
 EXIT_NOT_READY = 6
+_HTTP_STATUS = re.compile(r"\([a-z_]+, HTTP (\d{3})\)")
 _CODE = re.compile(r"\((?P<a>[a-z_]+), HTTP \d+\)|^\s*error: (?P<b>[a-z_]+)\s*$", re.M)
 
 
@@ -2718,6 +2719,13 @@ def torana(args: List[str]) -> Tuple[int, Any, str]:
 def error_code(stderr: str) -> str:
     m = _CODE.search(stderr or "")
     return (m.group("a") or m.group("b")) if m else ""
+
+
+def platform_refused(stderr: str) -> bool:
+    """The platform ANSWERED no (a 4xx about the plan or the branch), as opposed to "don't know" (a timeout, a 5xx,
+    an unreachable or logged-out platform), after which the same branch may still be accepted."""
+    m = _HTTP_STATUS.search(stderr or "")
+    return bool(m) and int(m.group(1)) in (409, 413, 422)
 
 
 def github_not_ready(plan_id: str, target_root: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -3342,8 +3350,9 @@ def run_commit(a: argparse.Namespace) -> int:
 
     ⛔ THE WORKING TREE IS NEVER TOUCHED. The scratch copy is built from `origin/<base>` (fetched), gated there, and
     the gated bytes are committed onto `origin/<base>` with a temporary index: no checkout, no switch, no stash. The
-    developer may be mid-work on any branch. ⛔ Never `--force`, never deletes a remote branch: an existing branch with
-    different content is a refusal, with what to do. ⛔ Reserve BEFORE pushing (`reserve-pr`): the platform can refuse
+    developer may be mid-work on any branch. ⛔ Never `--force`; an existing branch with different content is a
+    refusal, with what to do. ⛔ It deletes a remote branch in ONE case (F116): the platform refused the commit this
+    plan's run pushed, the branch still points at exactly that commit, and no PR is open from it. ⛔ Reserve BEFORE pushing (`reserve-pr`): the platform can refuse
     to RECORD a second PR on the same files, but only the reservation stops it from being opened.
 
     Exit: 0 committed / already_committed / recorded · 4 busy (lease, reservation) · 2 refused before any write ·
@@ -3499,6 +3508,7 @@ def run_commit(a: argparse.Namespace) -> int:
     if remote:                                   # its objects, so the comparison below can read its tree
         git(clone, "fetch", "--quiet", "origin", f"refs/heads/{branch}")
     made = _branch_record(work_dir).get(branch) or {}
+    made_here = made.get("commit") if made.get("plan_id") == rec["id"] else None
     old = _ZERO
     if local and not _same_change(clone, local, commit) and local != remote \
             and made.get("plan_id") == rec["id"] and made.get("commit") == local:
@@ -3594,11 +3604,19 @@ def run_commit(a: argparse.Namespace) -> int:
                                  "--base-sha", base_sha, "--base-branch", base, "--claim-id", claim,
                                  "--format", "json"])
     if rc != 0:
+        # ⭐ F116: a refused branch left on origin blocked every later run of the plan ("already exists on origin with
+        # different content"), and the only way out was a person deleting it. So the run takes back its own push. The
+        # commit stays in the private clone. ⛔ Only on an ANSWER: after a timeout the same branch may yet pass.
+        gone = None
+        if platform_refused(err) and (remote != commit or made_here == commit):
+            gone = _withdraw_branch(clone, top, branch, commit)
+            result["branch_removed"] = gone
+        where = (f"{branch} was removed from origin again (commit {commit[:12]} stays in {clone})" if gone else
+                 f"{branch} is pushed at {commit[:12]}")
         return done("refused", 2,
                     f"the platform refused the pushed branch: {err.strip()[-400:]}",
-                    f"NO PR was opened, so there is nothing to close. {branch} is pushed at "
-                    f"{commit[:12]}; read the reason on the plan "
-                    f"(`torana remediation-plan {rec['id']} get`), fix the branch and rerun")
+                    f"NO PR was opened, so there is nothing to close. {where}; read the reason on the plan "
+                    f"(`torana remediation-plan {rec['id']} get`), then rerun once it is resolved")
     log("branch verified against the plan; opening the PR")
 
     body_path = _write_text(os.path.join(work_dir, "pr-body.md"), text["body"])
@@ -3654,6 +3672,21 @@ def _primary_remediation(rec: Dict[str, Any]) -> Optional[str]:
 def caused_by_fix(ci: Dict[str, Any]) -> bool:
     """Does the stored CI read attribute at least one failed check to the fix itself (D-05B)?"""
     return any(((c.get("attribution") or {}).get("verdict") == "caused_by_fix") for c in ci.get("checks") or [])
+
+
+def _withdraw_branch(clone: str, top: str, branch: str, sha: str) -> bool:
+    """F116: delete `branch` on origin, only while it still points at `sha` (the commit this plan's run pushed) and
+    no PR is open from it. Deleting the head of an open PR closes that PR, so "cannot tell" also leaves it.
+    ⛔ The lease makes the sha check and the delete ONE step on the server: a commit pushed meanwhile is never lost."""
+    rc, out, _ = gh(["pr", "list", "--head", branch, "--state", "open", "--json", "number"], top)
+    try:
+        if rc != 0 or json.loads(out) != []:
+            return False
+    except ValueError:
+        return False
+    ref = f"refs/heads/{branch}"
+    rc, _, _ = git(clone, "push", f"--force-with-lease={ref}:{sha}", "origin", f":{ref}")
+    return rc == 0
 
 
 def _delete_side_ref(top: str, ref: str, sha: str) -> Optional[bool]:

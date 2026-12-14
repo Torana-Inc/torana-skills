@@ -159,7 +159,7 @@ def _package_relationships(result: Dict[str, Any]) -> Dict[str, str]:
     in `Results[].Packages[]`, which only exists when `--list-all-pkgs` is passed. Reading
     `vuln["Relationship"]` — which is what this module did — therefore returns None for
     every finding even on a run that asked for the data, and every stored row carries an
-    empty dependency_type. MEASURED on classie_backend: `Relationship` on Vulnerabilities
+    empty dependency_type. MEASURED on a customer backend: `Relationship` on Vulnerabilities
     = None x18, while on Packages = root 9, direct 140, indirect 476. The information was
     there the whole time, one array over.
 

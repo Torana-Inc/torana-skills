@@ -364,6 +364,28 @@ integration record to open) or `derived`. ⚠️ `UNRESOLVED RUNS` counts runs w
 destination could not be worked out at all, across the whole tenant: a non-zero value
 means the list may be missing writers.
 
+### Container registries: which builds stay LIVE — `image-release-tags`
+
+A container finding is kept per IMAGE: one finding for each (image, vulnerability), open while a LIVE build of
+the image carries it. A build is live when it is the newest, deployed in an environment, or carries a tag the
+integration's release-tag pattern matches. States: `default` (semver-like tags), `custom`, `off` (no tag
+keeps a build live). Read and preview need integrations:read; `set` needs integrations:update.
+
+```bash
+"$TORANA" integrations image-release-tags show <IID>                       # state, pattern, the managing Deployment
+"$TORANA" integrations image-release-tags preview <IID> --pattern '^release-\d+$'   # dry run: digests made live /
+                                                                           # no longer live, findings opened / closed
+"$TORANA" integrations image-release-tags set <IID> --pattern '^release-\d+$'
+"$TORANA" integrations image-release-tags set <IID> --default              # or --off
+"$TORANA" vulnerability '<image finding id>' live-digests                  # a finding's live builds + "also in N older"
+```
+
+⛔ Preview before `set` and quote its four counts. A change of more than 500 digests and findings asks for
+confirmation (`--yes` skips the question only after the person agreed). A Deployment-managed integration is saved
+through its Deployment (deployment:update); `set` does that by itself. An invalid pattern is refused with the
+platform's reason: quote it.
+
+
 ### Is it actually scheduled? — `schedule`
 
 ```bash

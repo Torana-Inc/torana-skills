@@ -15,7 +15,7 @@ description: >
   profile) that drops into the `vulnerabilities` / `repositories` sink tables
   under a source-neutral repository id.
 metadata:
-  version: "2.11.1"
+  version: "2.11.2"
   last_updated: "2026-12-10"
   platform_version_tested: "2026.1"
 ---
@@ -859,7 +859,8 @@ failed CI re-run once the provider merges. The triage skill's D5b runs it.
 
 **Laptop lane exit codes** (`--json`: `{plan_id, mode, status, branch, commit, base_sha, draft, pushed, pr, claim_id,
 why, next}`): 0 `committed` / `already_committed` / `recorded` · 2 `refused` before any write (not approved, already
-has a PR, `--repo` is not the target, branch conflict, `origin/<base>` unfetchable) ·
+has a PR, `--repo` is not the target, branch conflict, `origin/<base>` unfetchable), or the platform refused the pushed
+branch: no PR is opened and the run removes its own branch from origin (`branch_removed: true`), so a rerun starts clean ·
 4 `busy` (lease held, or another PR on these files: wait) · 6 `github_not_ready` (each check names who fixes it;
 `gh` missing or logged out is one of them, `gh_cli`; a check with `admin_detail` prints it on its own line, "For your
 Torana administrator: …") ·
@@ -1011,14 +1012,14 @@ no-fix dependency is switched off for now (`REMOVALS_ENABLED`).
   zero path-prefixed, every result still resolving to its rule entry.
 
 - **v2.8.1 (2026-09-23)** — **Pinning the ruleset renamed every rule, re-keying every
-  SAST finding.** A regression from v2.7.0's pin, found on Classie. Semgrep names a rule
+  SAST finding.** A regression from v2.7.0's pin, found on one tenant. Semgrep names a rule
   after where it was LOADED FROM: with `--config <file>` the id becomes
   `<path with / -> .>.<rule id>`, so ids went from
   `github-actions.security.github-actions-mutable-action-tag` to a 222-character string
   beginning `home.<user>..claude.plugins.cache.torana-skills.torana.0.3.1.…`. Only a
   REGISTRY config yields the bare form. Three failures at once, none loud: the server's
   SAST fingerprint hashes the ruleId, so **every finding was re-keyed and duplicated** —
-  `classie-tenant-manager` went **34 -> 68 rows at an unchanged commit**, same findings,
+  `tenant-manager` went **34 -> 68 rows at an unchanged commit**, same findings,
   two identities, both Open; the id embeds the plugin VERSION, so each release would
   re-key them again; and it embeds the operator's HOME DIRECTORY and username in a stored,
   customer-visible identifier, making rule identity differ between operators scanning the
@@ -1028,7 +1029,7 @@ no-fix dependency is switched off for now (`REMOVALS_ENABLED`).
   the ruleset's DIRECTORY, not its filename: semgrep rendered `rules/semgrep-default.yaml`
   as `rules.yaml`, dropping the stem and keeping the extension. Verified on a live scan —
   bare registry ids across all 1,074 rules, every result still resolving to its rule entry,
-  coverage line still `ruleset pinned`. ⚠️ Classie's existing duplicate rows do not
+  coverage line still `ruleset pinned`. ⚠️ Existing duplicate rows do not
   self-heal; a re-scan converges on the pre-v2.7.0 ids and strands the v2.7.0 set.
 
 - **v2.8.0 (2026-09-22)** — **Lock files Trivy skipped are read; direct/transitive no

@@ -53,21 +53,11 @@ customer-plugin` regenerates `plugins/` here. Measured 2026-10-04 — `--scan-sc
 sat in `pantheon-cli` while the scanner installed a copy without it, which would have
 retired nothing on every nightly run while reporting success.
 
-## Public or private?
+## This repo is public
 
-**Private for now; the content is written to be public-safe either way.** Two separate
-questions, and conflating them is the trap:
+It stays public (decided 2026-12-14). Anyone can read every file, on every pushed branch, and inside the bundled
+wheels; forks and caches keep copies that cannot be recalled. So:
 
-- Visibility decides who can *discover and install*. Private works — `/plugin marketplace
-  add` uses the customer's own git credentials — at the cost of granting every customer
-  developer read access to a `Torana-Inc` repo.
-- Visibility does **not** decide who can *read the files*. Installing clones this
-  repository onto the customer's machine. A private repo protects us from non-customers,
-  not from customers. Anything we would not want a customer to read must not be in here,
-  private or not.
-
-Public is the likely end state (no access administration, and a scanner that produces
-SARIF with no Torana account is a good front door), but it is irreversible in practice —
-forks and caches outlive a visibility flip. Decide after the blockers in
-`pantheon-cli/docs/CUSTOMER_PLUGIN_UPSTREAM_FIXES.md` are closed and two customers have
-installed cold. Nothing about the install command changes when we flip it.
+- A push to any branch is a publication. Build and review locally first.
+- Nothing that names a customer, and nothing internal, comments included. The build's leak check refuses what it knows;
+  you are still the reviewer.
